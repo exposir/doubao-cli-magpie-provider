@@ -152,3 +152,49 @@ test("provider models unwraps host context and falls back safely", async () => {
   });
   assert.equal(await failing.provider.models(provider, { auth: { type: "api", key: '{"mode":"local"}' } }), provider.models);
 });
+
+test("loader.fetch forwards Request.signal and X-Magpie-Effort header across Header shapes", async () => {
+  /** @type {any[]} */
+  const seen = [];
+  const plugin = await DoubaoCliMagpiePlugin({
+    localBackend: fakeLocal({
+      async *streamTurn(req) {
+        seen.push({ effort: req.effort, signal: req.signal });
+        yield { type: "done", content: "ok", reasoning: "", toolCalls: [] };
+      },
+    }),
+  });
+  const loaded = await plugin.auth.loader(async () => ({ type: "api", key: '{"mode":"local"}' }));
+
+  // Request object with its own signal & Headers
+  const ctrl = new AbortController();
+  const reqObj = new Request("https://doubao-cli.magpie.local/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-magpie-effort": "high" },
+    body: JSON.stringify({ model: "m-fast", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    signal: ctrl.signal,
+  });
+  const r1 = await loaded.fetch(reqObj);
+  assert.equal(r1.status, 200);
+  assert.equal(seen[0].effort, "high");
+  assert.equal(seen[0].signal, reqObj.signal);
+  ctrl.abort();
+  assert.equal(seen[0].signal.aborted, true);
+
+  // Tuple headers and plain object headers
+  const r2 = await loaded.fetch("https://doubao-cli.magpie.local/v1/chat/completions", {
+    method: "POST",
+    headers: [["X-Magpie-Effort", "medium"]],
+    body: JSON.stringify({ model: "m-fast", stream: false, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(seen[1].effort, "medium");
+
+  const r3 = await loaded.fetch("https://doubao-cli.magpie.local/v1/responses", {
+    method: "POST",
+    headers: { "X-Magpie-Effort": "low" },
+    body: JSON.stringify({ model: "m-fast", stream: false, input: "hi" }),
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(seen[2].effort, "low");
+});

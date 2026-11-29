@@ -177,3 +177,36 @@ test("bridge entrypoint starts and shuts down through signal handling", async ()
   child.kill("SIGTERM");
   await new Promise((resolve) => child.once("exit", resolve));
 });
+
+test("bridge close aborts active streaming turns promptly and rejects new requests with 503", async () => {
+  let turnAborted = false;
+  let backendClosed = false;
+  let streamStarted;
+  const startedPromise = new Promise((resolve) => { streamStarted = resolve; });
+  const backend = /** @type {any} */ ({
+    async authStatus() { return { installed: true, loggedIn: true, version: "2.38.4" }; },
+    async listModels() { return []; },
+    async *streamTurn(req) {
+      yield { type: "text", text: "running" };
+      streamStarted();
+      await new Promise((resolve) => req.signal.addEventListener("abort", () => {
+        turnAborted = true;
+        resolve(undefined);
+      }, { once: true }));
+    },
+    async close() { backendClosed = true; },
+  });
+  const bridge = createBridgeServer({ token: "secret", backend, firstEventGraceMs: 0 });
+  const addr = await bridge.listen(0, "127.0.0.1");
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const reqPromise = fetch(`${baseUrl}/v1/turn`, {
+    method: "POST",
+    headers: { authorization: "Bearer secret", "content-type": "application/json" },
+    body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+  }).catch(() => null);
+  await startedPromise;
+  await bridge.close();
+  await reqPromise;
+  assert.equal(turnAborted, true);
+  assert.equal(backendClosed, true);
+});

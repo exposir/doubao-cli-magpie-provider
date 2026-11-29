@@ -358,3 +358,69 @@ test("Responses cancellation aborts the upstream signal", async () => {
   await reader.cancel();
   assert.equal(signal?.aborted, true);
 });
+
+test("Responses merges mixed assistant text + function_call, normalizes json_schema, and guards premature EOF", async () => {
+  const translated = responsesToChatRequest({
+    model: "m",
+    input: [
+      { type: "message", role: "user", content: "find x" },
+      { type: "message", role: "assistant", content: "Checking" },
+      { type: "function_call", call_id: "c1", name: "lookup", arguments: '{"item":"x"}' },
+      { type: "function_call_output", call_id: "c1", output: "42" },
+    ],
+    text: {
+      format: {
+        type: "json_schema",
+        name: "answer_schema",
+        schema: { type: "object", properties: { answer: { type: "number" } } },
+        strict: true,
+      },
+    },
+  });
+  assert.equal(translated.messages.length, 3);
+  assert.equal(translated.messages[1].role, "assistant");
+  assert.equal(translated.messages[1].content, "Checking");
+  assert.equal(/** @type {any} */ (translated.messages[1]).tool_calls.length, 1);
+  assert.deepEqual(translated.response_format, {
+    type: "json_schema",
+    json_schema: {
+      name: "answer_schema",
+      schema: { type: "object", properties: { answer: { type: "number" } } },
+      strict: true,
+    },
+  });
+
+  // Premature EOF without done event must fail in both Chat & Responses (stream + non-stream)
+  const truncatedBackend = fakeBackend([{ type: "text", text: "partial" }]);
+  await assert.rejects(
+    () => handleChatCompletions(truncatedBackend, { model: "m", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    (/** @type {any} */ err) => err.code === "UPSTREAM_TRUNCATED" && err.status === 502,
+  );
+  const chatSse = await readSse(await handleChatCompletions(truncatedBackend, { model: "m", stream: true, messages: [{ role: "user", content: "hi" }] }));
+  assert.match(chatSse, /UPSTREAM_TRUNCATED/);
+  assert.match(chatSse, /"status":502/);
+  assert.match(chatSse, /"type":"upstream_error"/);
+
+  await assert.rejects(
+    () => handleResponses(truncatedBackend, { model: "m", stream: false, input: "hi" }),
+    (/** @type {any} */ err) => err.code === "UPSTREAM_TRUNCATED" && err.status === 502,
+  );
+  const respSse = await readSse(await handleResponses(truncatedBackend, { model: "m", stream: true, input: "hi" }));
+  assert.match(respSse, /response\.failed/);
+  assert.match(respSse, /UPSTREAM_TRUNCATED/);
+  assert.match(respSse, /"status":502/);
+
+  // defaultEffort fallback (X-Magpie-Effort) applies when body omits effort
+  let capturedEffort;
+  const effortBackend = {
+    async *streamTurn(req) {
+      capturedEffort = req.effort;
+      yield { type: "done", content: "ok", reasoning: "", toolCalls: [] };
+    },
+  };
+  await handleChatCompletions(effortBackend, { model: "m", stream: false, messages: [{ role: "user", content: "hi" }] }, { defaultEffort: "high" });
+  assert.equal(capturedEffort, "high");
+  capturedEffort = undefined;
+  await handleResponses(effortBackend, { model: "m", stream: false, input: "hi" }, { defaultEffort: "medium" });
+  assert.equal(capturedEffort, "medium");
+});

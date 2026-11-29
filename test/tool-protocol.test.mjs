@@ -348,3 +348,71 @@ test("message, image, header, and interaction branches handle edge inputs", () =
   const parser = parserFixture();
   assert.equal(parser.push(invalidAsk) + parser.finish(), invalidAsk);
 });
+
+test("parser Markdown fence/backtick state is chunk-invariant and bounds unclosed spans", () => {
+  const tag = `${TOOL_OPEN}{"name":"lookup","arguments":{"item":"x"}}${TOOL_CLOSE}`;
+
+  // 1. Mid-line ``` inside a fence must NEVER close the fence regardless of chunk boundaries
+  const fenceSample = `\`\`\`\nfoo \`\`\`\n${tag}\n\`\`\`\n`;
+  const single = parserFixture();
+  single.push(fenceSample);
+  single.finish();
+  assert.equal(single.toolCalls.length, 0);
+
+  const splitFence = parserFixture();
+  for (const ch of ["```\n", "foo ", "```\n", tag, "\n  ", "``", "`\n"]) {
+    splitFence.push(ch);
+  }
+  splitFence.finish();
+  assert.equal(splitFence.inFence, false);
+  assert.equal(splitFence.toolCalls.length, 0);
+
+  // 2. Inline double-backtick split across chunk end followed by 3rd backtick must NOT close early
+  const pInline = parserFixture();
+  const outInline = pInline.push("``a ") + pInline.push("``") + pInline.push("` still code " + tag + " `` done") + pInline.finish();
+  assert.equal(pInline.toolCalls.length, 0);
+  assert.ok(outInline.includes(tag));
+
+  // 3. Single-line triple-backtick inline span is NOT treated as an unclosed fence
+  const pTriple = parserFixture();
+  const outTriple = pTriple.push(`\`\`\`${tag}\`\`\`\n${tag}`) + pTriple.finish();
+  assert.equal(pTriple.toolCalls.length, 1);
+  assert.ok(outTriple.includes(tag));
+
+  // 4. Unclosed inline backtick crossing blank line flushes cleanly instead of stalling
+  const pUnclosedTick = parserFixture();
+  const flushedTick = pUnclosedTick.push("`unclosed\n\nparagraph");
+  assert.ok(flushedTick.includes("`unclosed"));
+  assert.equal(pUnclosedTick.inlineTickLen, 0);
+
+  // 5. History image digests differentiate otherwise identical prompts in session key
+  const pngA = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const gifB = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+  const mA = normalizeMessages([{ role: "user", content: [{ type: "text", text: "same" }, { type: "image_url", image_url: { url: pngA } }] }]);
+  const mB = normalizeMessages([{ role: "user", content: [{ type: "text", text: "same" }, { type: "image_url", image_url: { url: gifB } }] }]);
+  assert.notEqual(
+    computeSessionKey({ model: "m", instructions: [], tools: [], messages: mA.conversation }),
+    computeSessionKey({ model: "m", instructions: [], tools: [], messages: mB.conversation }),
+  );
+
+  // 6. Truncated PNG is rejected before writing to disk; valid GIF/JPEG/WEBP are accepted
+  const badPng = materializeImages([{ mimeType: "image/png", data: Buffer.from("\x89PNG\r\n\x1a\nshort").toString("base64") }], "hi");
+  assert.match(badPng.notes[0], /skipped/);
+  badPng.cleanup();
+
+  const validFormats = materializeImages([
+    { mimeType: "image/gif", data: Buffer.from("GIF89a\x01\x00\x01\x00").toString("base64") },
+    { mimeType: "image/jpeg", data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]).toString("base64") },
+    { mimeType: "image/webp", data: Buffer.from("RIFF\x10\x00\x00\x00WEBP").toString("base64") },
+  ], "hi");
+  assert.equal(validFormats.notes.filter((n) => n.includes("Attached image:")).length, 3);
+  validFormats.cleanup();
+
+  // 7. Object content serializes cleanly instead of "[object Object]" and flat json_schema renders
+  const objMsg = normalizeMessages([{ role: "user", content: { a: 1 } }]);
+  assert.equal(objMsg.conversation[0].content, '{"a":1}');
+  assert.match(
+    buildSessionHeader({ instructions: [], tools: [], responseFormat: { type: "json_schema", schema: { type: "object" } } }),
+    /matching this schema/,
+  );
+});

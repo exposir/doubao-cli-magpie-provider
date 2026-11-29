@@ -112,6 +112,10 @@ test("error normalization preserves retry metadata and handles every error shape
   assert.equal(normalizeError(new Error("boom")).status, 502);
   assert.equal(normalizeError("boom").status, 502);
   assert.equal(normalizeError({ code: -32603, message: "busy" }).status, 429);
+  assert.equal(normalizeError({ code: -32603, message: "The service is busy. Please try again later." }).code, "DOUBAO_CAPACITY_EXCEEDED");
+  assert.equal(normalizeError({ code: -32603, message: "The service is busy. Please try again later." }).retryAfter, 5);
+  assert.equal(normalizeError({ code: "DOUBAO_CAPACITY_EXCEEDED", status: 429, message: "The service is busy.", retryAfter: 9 }).retryAfter, 9);
+  assert.equal(normalizeError({ code: "DOUBAO_CAPACITY_EXCEEDED", status: 429, message: "The service is busy.", retryAfter: 9 }).code, "DOUBAO_CAPACITY_EXCEEDED");
   assert.equal(normalizeError({ code: -32603, message: "internal" }).status, 502);
   assert.equal(normalizeError({ code: -32000, message: "Unrelated" }).status, 401);
   assert.equal(normalizeError({ code: "X", message: "bad", status: 999 }).status, 502);
@@ -231,4 +235,40 @@ test("reaper kills marked children whose owner is gone", async () => {
   } finally {
     if (child.pid && isPidAlive(child.pid)) signalProcessGroup(child.pid, "SIGKILL");
   }
+});
+
+test("requireFreeDisk detaches abort listener and ModelCatalog isolates caller aborts", async () => {
+  // Verify requireFreeDisk removes abort listener after completing
+  let added = 0;
+  let removed = 0;
+  const fakeSignal = /** @type {any} */ ({
+    aborted: false,
+    throwIfAborted() {},
+    addEventListener() { added++; },
+    removeEventListener() { removed++; },
+  });
+  await requireFreeDisk("/tmp", 1, {
+    signal: fakeSignal,
+    probe: async () => /** @type {any} */ ({ bavail: 1000, bsize: 4096 }),
+  });
+  assert.equal(added, 1);
+  assert.equal(removed, 1);
+
+  // Verify single-flight ModelCatalog does not poison concurrent caller B when caller A aborts
+  /** @type {(models: any[]) => void} */
+  let resolveFetch = () => {};
+  const liveModels = [{ id: "live-m", name: "Live", efforts: ["high"], isDefault: true }];
+  const catalog = new ModelCatalog(resolveCliLaunch(), {
+    fetcher: () => new Promise((resolve) => { resolveFetch = resolve; }),
+  });
+  const ctrlA = new AbortController();
+  const pA = catalog.list({ signal: ctrlA.signal });
+  const pB = catalog.list();
+  ctrlA.abort();
+  await assert.rejects(pA, (/** @type {any} */ err) => err.code === "REQUEST_CANCELLED" && err.status === 499);
+  resolveFetch(liveModels);
+  assert.deepEqual(await pB, liveModels);
+
+  // Already-aborted caller fails fast before triggering refresh
+  await assert.rejects(() => catalog.list({ signal: ctrlA.signal }), (/** @type {any} */ err) => err.code === "REQUEST_CANCELLED");
 });

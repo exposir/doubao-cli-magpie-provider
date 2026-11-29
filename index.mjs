@@ -220,9 +220,13 @@ export default async function DoubaoCliMagpiePlugin(input = {}) {
               } catch {
                 throw new DoubaoError("Malformed JSON request body.", 400, "INVALID_JSON");
               }
+              const signal = init.signal ?? (typeof reqInput === "object" && reqInput && "signal" in reqInput ? reqInput.signal : undefined);
+              const headerEffort = readHeader(init.headers, "x-magpie-effort")
+                ?? (typeof reqInput === "object" && reqInput && "headers" in reqInput ? readHeader(reqInput.headers, "x-magpie-effort") : undefined);
               const callOpts = {
-                signal: init.signal,
+                signal,
                 localTitle: option("local_title", true),
+                defaultEffort: headerEffort,
               };
               return reqUrl.pathname === RESPONSES_PATH
                 ? await handleResponses(backend, body, callOpts)
@@ -250,4 +254,34 @@ export default async function DoubaoCliMagpiePlugin(input = {}) {
       },
     },
   };
+}
+
+/**
+ * Case-insensitive header reader supporting Headers, tuples, and plain objects.
+ * @param {any} headers
+ * @param {string} name
+ */
+function readHeader(headers, name) {
+  if (!headers) return undefined;
+  const lower = name.toLowerCase();
+  if (typeof headers.get === "function") {
+    const val = headers.get(name);
+    return typeof val === "string" && val.trim() ? val.trim() : undefined;
+  }
+  if (Array.isArray(headers)) {
+    for (const pair of headers) {
+      if (Array.isArray(pair) && String(pair[0] || "").toLowerCase() === lower && pair[1]) {
+        return String(pair[1]).trim() || undefined;
+      }
+    }
+    return undefined;
+  }
+  if (typeof headers === "object") {
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === lower && v !== undefined && v !== null) {
+        return String(v).trim() || undefined;
+      }
+    }
+  }
+  return undefined;
 }

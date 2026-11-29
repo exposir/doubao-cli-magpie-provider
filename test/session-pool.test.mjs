@@ -456,3 +456,75 @@ test("pool helpers enforce busy, replacement, and bounded eviction rules", async
   assert.equal(backend.pool.size, 16);
   await backend.close();
 });
+
+test("LocalAcpBackend keeps warm worker managed on oversized follow-up and close() cancels active turns", async () => {
+  const cli = createFakeCli();
+  const backend = new LocalAcpBackend({
+    command: cli.command,
+    args: cli.args,
+    limits: { minFreeDiskBytes: 0, idleRuntimeMs: 0, maxPromptBytes: 4096 },
+    reap: false,
+  });
+  try {
+    let firstDone;
+    for await (const ev of backend.streamTurn({
+      model: "m-fast",
+      messages: [{ role: "user", content: "NORMAL_TURN" }],
+    })) {
+      if (ev.type === "done") firstDone = ev;
+    }
+    assert.ok(firstDone);
+    assert.equal(backend.pool.size, 1);
+
+    // Oversized follow-up throws PROMPT_TOO_LARGE without orphaning the pooled worker
+    await assert.rejects(
+      async () => {
+        for await (const _ of backend.streamTurn({
+          model: "m-fast",
+          messages: [
+            { role: "user", content: "NORMAL_TURN" },
+            { role: "assistant", content: firstDone.content },
+            { role: "user", content: "x".repeat(5000) },
+          ],
+        })) {}
+      },
+      (/** @type {any} */ err) => err.code === "PROMPT_TOO_LARGE",
+    );
+    assert.equal(backend.pool.size, 1);
+
+    // Start an active turn, then call backend.close() -> active worker is cancelled & terminated
+    /** @type {() => void} */
+    let ready = () => {};
+    const readyPromise = new Promise((resolve) => { ready = () => resolve(undefined); });
+    const activeResult = (async () => {
+      try {
+        for await (const ev of backend.streamTurn({
+          model: "m-fast",
+          messages: [{ role: "user", content: "ABORT_TURN" }],
+        })) {
+          if (ev.type === "text" && /** @type {any} */ (ev).text === "ABORT_READY") ready();
+        }
+        return null;
+      } catch (err) {
+        return err;
+      }
+    })();
+    await readyPromise;
+    await backend.close();
+    const activeErr = /** @type {any} */ (await activeResult);
+    assert.ok(activeErr && (activeErr.code === "SERVICE_SHUTTING_DOWN" || activeErr.status >= 400));
+    assert.equal(backend.pool.size, 0);
+    assert.equal(backend.activeWorkers.size, 0);
+
+    // Subsequent turns after close() fail fast with 503
+    await assert.rejects(
+      async () => {
+        for await (const _ of backend.streamTurn({ model: "m-fast", messages: [{ role: "user", content: "hi" }] })) {}
+      },
+      (/** @type {any} */ err) => err.code === "SERVICE_SHUTTING_DOWN" && err.status === 503,
+    );
+  } finally {
+    await backend.close();
+    cli.cleanup();
+  }
+});

@@ -69,6 +69,9 @@ export function createBridgeServer(opts = {}) {
   const backend = opts.backend ?? new LocalAcpBackend();
   const firstEventGraceMs = opts.firstEventGraceMs ?? DEFAULT_FIRST_EVENT_GRACE_MS;
   const heartbeatMs = opts.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
+  /** @type {Set<AbortController>} */
+  const activeRequests = new Set();
+  let closing = false;
 
   const server = createServer(async (req, res) => {
     const sendJson = (status, data, extraHeaders = {}) => {
@@ -81,16 +84,28 @@ export function createBridgeServer(opts = {}) {
       res.end(JSON.stringify(data));
     };
 
+    if (closing) {
+      sendJson(503, { error: { code: "SERVICE_SHUTTING_DOWN", message: "Bridge is shutting down." } });
+      return;
+    }
+
     if (!verifyBearer(req.headers.authorization, token)) {
       sendJson(401, { error: { code: "DOUBAO_LOGIN_REQUIRED", message: "Invalid or missing bridge Bearer token." } });
       return;
     }
 
-    const url = new URL(req.url || "/", "http://127.0.0.1");
     const abort = new AbortController();
+    activeRequests.add(abort);
     res.on("close", () => { if (!res.writableEnded) abort.abort(); });
 
     try {
+      let url;
+      try {
+        url = new URL(req.url || "/", "http://127.0.0.1");
+      } catch {
+        throw new DoubaoError("Malformed request URL.", 400, "INVALID_REQUEST");
+      }
+
       if (req.method === "GET" && url.pathname === "/health") {
         const status = await backend.authStatus({ signal: abort.signal });
         sendJson(200, { ok: Boolean(status.installed && status.loggedIn), ...status });
@@ -109,22 +124,28 @@ export function createBridgeServer(opts = {}) {
         const firstPromise = gen.next();
         let first;
         let heartbeat;
+        let closedGen = false;
         try {
           if (firstEventGraceMs <= 0) {
             first = await firstPromise;
           } else {
-            const early = await Promise.race([
-              firstPromise.then(
-                (value) => ({ value }),
-                (error) => ({ error }),
-              ),
-              new Promise((resolve) => {
-                const timer = setTimeout(() => resolve({ timeout: true }), firstEventGraceMs);
-                timer.unref?.();
-              }),
-            ]);
-            if (early.error) throw early.error;
-            if (!early.timeout) first = early.value;
+            let graceTimer;
+            try {
+              const early = await Promise.race([
+                firstPromise.then(
+                  (value) => ({ value }),
+                  (error) => ({ error }),
+                ),
+                new Promise((resolve) => {
+                  graceTimer = setTimeout(() => resolve({ timeout: true }), firstEventGraceMs);
+                  graceTimer.unref?.();
+                }),
+              ]);
+              if (early.error) throw early.error;
+              if (!early.timeout) first = early.value;
+            } finally {
+              if (graceTimer) clearTimeout(graceTimer);
+            }
           }
           if (!first) {
             if (!res.destroyed && !res.writableEnded) {
@@ -151,9 +172,14 @@ export function createBridgeServer(opts = {}) {
           for await (const ev of gen) {
             if (await writeWithBackpressure(res, `${JSON.stringify(ev)}\n`) === false) break;
           }
+          closedGen = true;
           if (!res.writableEnded) res.end();
         } finally {
           if (heartbeat) clearInterval(heartbeat);
+          if (!closedGen) {
+            abort.abort();
+            try { await gen.return(); } catch { /* ignore */ }
+          }
         }
         return;
       }
@@ -171,8 +197,13 @@ export function createBridgeServer(opts = {}) {
         await writeWithBackpressure(res, `${JSON.stringify({ type: "error", error: norm })}\n`);
         res.end();
       }
+    } finally {
+      activeRequests.delete(abort);
     }
   });
+  server.headersTimeout = 30_000;
+  server.requestTimeout = 0;
+  server.keepAliveTimeout = 60_000;
 
   return {
     server,
@@ -187,8 +218,14 @@ export function createBridgeServer(opts = {}) {
       return typeof addr === "object" && addr ? addr : { address: host, port };
     },
     async close() {
-      await new Promise((resolve) => server.close(() => resolve(undefined)));
+      closing = true;
+      for (const ctrl of activeRequests) ctrl.abort();
+      activeRequests.clear();
+      const closeServer = new Promise((resolve) => server.close(() => resolve(undefined)));
+      server.closeIdleConnections?.();
       await backend.close();
+      server.closeAllConnections?.();
+      await closeServer;
     },
   };
 }
