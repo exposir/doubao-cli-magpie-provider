@@ -70,8 +70,15 @@ test("live: 2-turn client-owned tool calling with real ACP session reuse", { ski
     });
     assert.equal(r2.status, 200);
     const sse = await r2.text();
-    assert.match(sse, /MAGPIE-ACP-9981/);
     assert.match(sse, /data: \[DONE\]/);
+    const assembled = sse
+      .split("\n")
+      .filter((line) => line.startsWith("data: ") && !line.includes("[DONE]"))
+      .map((line) => {
+        try { return JSON.parse(line.slice(6))?.choices?.[0]?.delta?.content || ""; } catch { return ""; }
+      })
+      .join("");
+    assert.match(assembled, /MAGPIE-ACP-9981/);
   } finally {
     await backend.close();
   }
