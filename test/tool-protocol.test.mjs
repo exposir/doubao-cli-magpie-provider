@@ -4,15 +4,30 @@ import { existsSync } from "node:fs";
 import {
   buildSessionHeader,
   computeSessionKey,
+  enforceToolPolicy,
   formatMessages,
   materializeImages,
   normalizeMessages,
   normalizeTools,
+  parseDataImageUrl,
   splitConversationForReuse,
   StreamingReplyParser,
+  ASK_CLOSE,
+  ASK_OPEN,
   TOOL_CLOSE,
   TOOL_OPEN,
 } from "../lib/tool-protocol.mjs";
+
+function parserFixture() {
+  return new StreamingReplyParser({
+    allowedTools: new Set(["lookup", "second"]),
+    toolsEnabled: true,
+  });
+}
+
+function toolTag(name = "lookup", argumentsValue = { item: "public-item" }) {
+  return `${TOOL_OPEN}${JSON.stringify({ name, arguments: argumentsValue })}${TOOL_CLOSE}`;
+}
 
 test("StreamingReplyParser streams prose and fenced code immediately without buffering", () => {
   const parser = new StreamingReplyParser({ allowedTools: new Set(["read_file"]), toolsEnabled: true });
@@ -178,4 +193,158 @@ test("materializeImages enforces pre-write prompt cap and cleans up private temp
   assert.match(res.notes[0], /img-0\.png/);
   res.cleanup();
   assert.equal(existsSync(res.dir), false);
+});
+
+test("parser protects inline code, indented code, fenced code, and interaction tags", () => {
+  const tag = toolTag();
+  const cases = [
+    `\`${tag}\``,
+    `\`\`${tag}\`\``,
+    `    ${tag}\n`,
+    `\t${tag}\n`,
+    `~~~xml\n${tag}\n~~~\n`,
+    `\`\`\`\`xml\n${tag}\n\`\`\`\`\n`,
+  ];
+  for (const text of cases) {
+    const parser = parserFixture();
+    const out = parser.push(text) + parser.finish();
+    assert.equal(out, text);
+    assert.equal(parser.toolCalls.length, 0);
+  }
+
+  const ask = '<interaction_ask>{"questions":[{"display_message":"Continue?","options":[{"label":"Yes","description":"Go"}]}]}</interaction_ask>';
+  const fencedAsk = parserFixture();
+  assert.equal(fencedAsk.push(`\`${ask}\``) + fencedAsk.finish(), `\`${ask}\``);
+
+  const normal = parserFixture();
+  const normalOut = normal.push(`Before\n${tag}\nAfter`) + normal.finish();
+  assert.equal(normalOut, "Before\nAfter");
+  assert.equal(normal.toolCalls.length, 1);
+});
+
+test("parser handles code state across arbitrary chunks without moving emitted text", () => {
+  const tag = toolTag();
+  const samples = [
+    `prefix \`\`${tag}\`\` suffix`,
+    `alpha\n    ${tag}\nomega`,
+    `alpha\n~~~js\n${tag}\n~~~\nomega`,
+  ];
+  for (const sample of samples) {
+    const expectedParser = parserFixture();
+    const expected = expectedParser.push(sample) + expectedParser.finish();
+    for (let split = 0; split <= sample.length; split++) {
+      const parser = parserFixture();
+      const out = parser.push(sample.slice(0, split))
+        + parser.push(sample.slice(split))
+        + parser.finish();
+      assert.equal(out, expected);
+      assert.deepEqual(parser.toolCalls.map((c) => c.function.name), expectedParser.toolCalls.map((c) => c.function.name));
+    }
+  }
+});
+
+test("parser normalizes fenced JSON and validates object arguments strictly", () => {
+  const wrapped = `${TOOL_OPEN}\n\`\`\`json\n{"name":"lookup","arguments":{"item":"wrapped"}}\n\`\`\`\n${TOOL_CLOSE}`;
+  const labelled = `${TOOL_OPEN} json: {"name":"lookup","arguments":{"item":"labelled"}} json ${TOOL_CLOSE}`;
+  const validString = `${TOOL_OPEN}{"name":"lookup","arguments":"{\\"item\\":\\"string\\"}"}${TOOL_CLOSE}`;
+  const p1 = parserFixture();
+  const p2 = parserFixture();
+  const p3 = parserFixture();
+  assert.equal(p1.push(wrapped) + p1.finish(), "");
+  assert.equal(p2.push(labelled) + p2.finish(), "");
+  assert.equal(p3.push(validString) + p3.finish(), "");
+  assert.deepEqual(JSON.parse(p1.toolCalls[0].function.arguments), { item: "wrapped" });
+  assert.deepEqual(JSON.parse(p2.toolCalls[0].function.arguments), { item: "labelled" });
+  assert.deepEqual(JSON.parse(p3.toolCalls[0].function.arguments), { item: "string" });
+
+  for (const text of [
+    `${TOOL_OPEN}{"name":"lookup","arguments":"bad JSON"}${TOOL_CLOSE}`,
+    `${TOOL_OPEN}{"name":"lookup","arguments":[1,2]}${TOOL_CLOSE}`,
+    `${TOOL_OPEN}{"name":"lookup","arguments":1}${TOOL_CLOSE}`,
+  ]) {
+    const parser = parserFixture();
+    assert.equal(parser.push(text) + parser.finish(), text);
+    assert.equal(parser.toolCalls.length, 0);
+  }
+});
+
+test("tool policy filters parallel calls and fails closed for required choices", () => {
+  const calls = [
+    { id: "a", type: "function", function: { name: "lookup", arguments: "{}" } },
+    { id: "b", type: "function", function: { name: "second", arguments: "{}" } },
+  ];
+  assert.deepEqual(enforceToolPolicy({ toolCalls: calls, parallelToolCalls: false }), calls.slice(0, 1));
+  assert.throws(
+    () => enforceToolPolicy({ toolCalls: [], toolChoice: "required" }),
+    (/** @type {any} */ err) => err.code === "TOOL_CHOICE_VIOLATION",
+  );
+  assert.throws(
+    () => enforceToolPolicy({ toolCalls: calls, toolChoice: { type: "function", function: { name: "missing" } } }),
+    (/** @type {any} */ err) => err.code === "TOOL_CHOICE_VIOLATION",
+  );
+  assert.deepEqual(
+    enforceToolPolicy({ toolCalls: calls, toolChoice: { type: "tool", name: "second" } }),
+    [calls[1]],
+  );
+});
+
+test("Anthropic tool blocks canonicalize into the same warm-session key", () => {
+  const tools = normalizeTools([{ type: "function", function: { name: "lookup", parameters: { b: 1, a: 2 } } }], "auto");
+  const instructions = [{ role: "system", content: "Use tools exactly." }];
+  const first = normalizeMessages([
+    { role: "user", content: [{ type: "text", text: "Use lookup" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "call_1", name: "lookup", input: { item: "x" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: "result" }] },
+  ]);
+  const second = normalizeMessages([
+    { role: "user", content: "Use lookup" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{\"item\":\"x\"}" } }],
+    },
+    { role: "tool", tool_call_id: "call_1", content: "result" },
+  ]);
+  assert.deepEqual(first.conversation, second.conversation);
+  const keyOpts = { model: "m", effort: "high", instructions, tools, messages: first.conversation.slice(0, 2) };
+  assert.equal(computeSessionKey(keyOpts), computeSessionKey({ ...keyOpts, messages: second.conversation.slice(0, 2) }));
+  assert.notEqual(
+    computeSessionKey({ ...keyOpts, toolChoice: "required" }),
+    computeSessionKey({ ...keyOpts, toolChoice: "auto" }),
+  );
+  assert.notEqual(
+    computeSessionKey({ ...keyOpts, parallelToolCalls: false }),
+    computeSessionKey({ ...keyOpts, parallelToolCalls: true }),
+  );
+  assert.notEqual(
+    computeSessionKey({ ...keyOpts, responseFormat: { type: "json_object" } }),
+    computeSessionKey({ ...keyOpts, responseFormat: undefined }),
+  );
+});
+
+test("message, image, header, and interaction branches handle edge inputs", () => {
+  assert.throws(() => normalizeMessages([]), (/** @type {any} */ err) => err.code === "INVALID_REQUEST");
+  assert.equal(parseDataImageUrl("data:image/svg+xml;base64,PHN2Zz4="), null);
+  assert.equal(parseDataImageUrl("https://example.com/a.png"), null);
+  assert.deepEqual(parseDataImageUrl("data:image/jpeg;base64,YQ=="), { mimeType: "image/jpeg", data: "YQ==" });
+  assert.equal(normalizeTools([], "auto").length, 0);
+  assert.equal(normalizeTools([{ type: "function", function: { name: " " } }], "auto").length, 0);
+  assert.deepEqual(normalizeTools([{ name: "bare" }], "auto")[0].parameters, { type: "object", properties: {} });
+
+  assert.match(
+    buildSessionHeader({ instructions: [], tools: normalizeTools([{ name: "x" }], "auto"), toolChoice: "auto" }),
+    /You may emit multiple/,
+  );
+  assert.match(
+    buildSessionHeader({ instructions: [], tools: normalizeTools([{ name: "x" }], "auto"), responseFormat: { type: "json_object" } }),
+    /Output ONLY/,
+  );
+  assert.match(
+    buildSessionHeader({ instructions: [], tools: normalizeTools([{ name: "x" }], "auto"), responseFormat: { type: "json_schema", json_schema: { schema: { type: "object" } } } }),
+    /matching this schema/,
+  );
+
+  const invalidAsk = `${ASK_OPEN}{"questions":[]}${ASK_CLOSE}`;
+  const parser = parserFixture();
+  assert.equal(parser.push(invalidAsk) + parser.finish(), invalidAsk);
 });

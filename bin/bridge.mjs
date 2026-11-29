@@ -6,6 +6,8 @@ import { DoubaoError, normalizeError } from "../lib/errors.mjs";
 import { LocalAcpBackend } from "../lib/session-pool.mjs";
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
+const DEFAULT_FIRST_EVENT_GRACE_MS = 1_500;
+const DEFAULT_HEARTBEAT_MS = 5_000;
 
 /**
  * Constant-time Bearer token check.
@@ -21,6 +23,33 @@ export function verifyBearer(header, expected) {
   return got.length === want.length && timingSafeEqual(got, want);
 }
 
+/** @param {{ retryAfter?: number }} error */
+export function retryHeaders(error) {
+  return error.retryAfter ? { "retry-after": String(error.retryAfter) } : {};
+}
+
+/**
+ * Write one HTTP chunk and wait for drain instead of buffering without bound.
+ * @param {import("node:http").ServerResponse} res
+ * @param {string} chunk
+ */
+export async function writeWithBackpressure(res, chunk) {
+  if (res.destroyed || res.writableEnded) return false;
+  if (res.write(chunk)) return true;
+  return await new Promise((resolve) => {
+    const cleanup = () => {
+      res.removeListener("drain", onDrain);
+      res.removeListener("close", onClose);
+      res.removeListener("error", onClose);
+    };
+    const onDrain = () => { cleanup(); resolve(true); };
+    const onClose = () => { cleanup(); resolve(false); };
+    res.once("drain", onDrain);
+    res.once("close", onClose);
+    res.once("error", onClose);
+  });
+}
+
 /**
  * Create a lightweight authenticated HTTP+NDJSON bridge server wrapping LocalAcpBackend.
  * Designed to run on a linux-x64 or darwin-arm64 host with `doubao` logged in,
@@ -31,15 +60,24 @@ export function verifyBearer(header, expected) {
  *   port?: number,
  *   token?: string,
  *   backend?: LocalAcpBackend,
+ *   firstEventGraceMs?: number,
+ *   heartbeatMs?: number,
  * }} [opts]
  */
 export function createBridgeServer(opts = {}) {
   const token = opts.token ?? process.env.DOUBAO_BRIDGE_TOKEN ?? "";
   const backend = opts.backend ?? new LocalAcpBackend();
+  const firstEventGraceMs = opts.firstEventGraceMs ?? DEFAULT_FIRST_EVENT_GRACE_MS;
+  const heartbeatMs = opts.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
 
   const server = createServer(async (req, res) => {
-    const sendJson = (status, data) => {
-      res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    const sendJson = (status, data, extraHeaders = {}) => {
+      if (res.destroyed || res.writableEnded) return;
+      res.writeHead(status, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        ...extraHeaders,
+      });
       res.end(JSON.stringify(data));
     };
 
@@ -68,15 +106,55 @@ export function createBridgeServer(opts = {}) {
       if (req.method === "POST" && url.pathname === "/v1/turn") {
         const body = await readJsonBody(req, MAX_BODY_BYTES);
         const gen = backend.streamTurn({ ...body, signal: abort.signal });
-        // Pull first event before sending 200 headers so validation/429/401 errors surface as HTTP errors
-        const first = await gen.next();
-        res.writeHead(200, { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" });
-        if (!first.done && first.value) res.write(`${JSON.stringify(first.value)}\n`);
-        for await (const ev of gen) {
-          if (res.writableEnded) break;
-          res.write(`${JSON.stringify(ev)}\n`);
+        const firstPromise = gen.next();
+        let first;
+        let heartbeat;
+        try {
+          if (firstEventGraceMs <= 0) {
+            first = await firstPromise;
+          } else {
+            const early = await Promise.race([
+              firstPromise.then(
+                (value) => ({ value }),
+                (error) => ({ error }),
+              ),
+              new Promise((resolve) => {
+                const timer = setTimeout(() => resolve({ timeout: true }), firstEventGraceMs);
+                timer.unref?.();
+              }),
+            ]);
+            if (early.error) throw early.error;
+            if (!early.timeout) first = early.value;
+          }
+          if (!first) {
+            if (!res.destroyed && !res.writableEnded) {
+              res.writeHead(200, { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" });
+            }
+            if (heartbeatMs > 0) {
+              let beating = false;
+              heartbeat = setInterval(async () => {
+                if (beating) return;
+                beating = true;
+                await writeWithBackpressure(res, ": keep-alive\n");
+                beating = false;
+              }, heartbeatMs);
+              heartbeat.unref?.();
+            }
+            first = await firstPromise;
+          } else if (!res.destroyed && !res.writableEnded) {
+            res.writeHead(200, { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" });
+          }
+
+          if (!first.done && first.value && !res.writableEnded) {
+            if (!await writeWithBackpressure(res, `${JSON.stringify(first.value)}\n`)) return;
+          }
+          for await (const ev of gen) {
+            if (await writeWithBackpressure(res, `${JSON.stringify(ev)}\n`) === false) break;
+          }
+          if (!res.writableEnded) res.end();
+        } finally {
+          if (heartbeat) clearInterval(heartbeat);
         }
-        res.end();
         return;
       }
 
@@ -84,9 +162,13 @@ export function createBridgeServer(opts = {}) {
     } catch (err) {
       const norm = normalizeError(err);
       if (!res.headersSent) {
-        sendJson(norm.status === 499 ? 499 : norm.status, { error: { code: norm.code, message: norm.message } });
+        sendJson(
+          norm.status === 499 ? 499 : norm.status,
+          { error: { code: norm.code, message: norm.message } },
+          retryHeaders(norm),
+        );
       } else if (!res.writableEnded) {
-        res.write(`${JSON.stringify({ type: "error", error: norm })}\n`);
+        await writeWithBackpressure(res, `${JSON.stringify({ type: "error", error: norm })}\n`);
         res.end();
       }
     }

@@ -13,8 +13,9 @@
 `doubao-cli-magpie-provider` 直接对接官方 **`@bytedance/doubao-cli`** 的 **ACP v1 协议（`doubao acp serve`）**，同时把**工具执行权 100% 留给调用方客户端**（如本机运行的 Claude Code、Codex、OpenCode）：
 
 - **官方 CLI 通道**：复用 `doubao login` 官方登录态与原生安全栈，不碰网页 Cookie、不拉桌面窗口、默认支持 4 路并发，动态发现账号下全部官方模型（如 `DeepSeek V4.1 Flash`、`GLM 5.4`、`Qwen 4 Max`、`Kimi K3.1 Pro`、`Doubao 2.1 Pro`、`MiMo V2.6` 等）及各自推理档位。
-- **100% 客户端自主执行工具**：将 `doubao acp serve` 隔离在只读空目录（`0555`）中运行，通过 ACP 权限拦截拒绝所有内置工具调用（仅在附带图片时放行当前会话私有临时目录的 `Read`）；外部 `tools[]` 通过高区分度 `<magpie_tool_call>` 单调流式状态机解析，不卡代码块首字，同时清洗偶发泄露的 `<interaction_ask>`。
-- **真正生效的 ACP 多轮复用**：每轮正常结束后按 `(model, effort, instructions, tools, messages + assistantReply)` 的 SHA-256 缓存热会话；下一轮携带工具结果或追问时精准命中同一 `sessionId`，**只发增量 delta**，首字延迟显著下降且避免重复发历史触发 262K 上限。
+- **100% 客户端自主执行工具**：将 `doubao acp serve` 隔离在只读空目录（`0555`）中运行，通过 ACP 权限拦截拒绝所有内置工具调用（仅在附带图片时放行当前会话私有临时目录的 `Read`）；外部 `tools[]` 通过高区分度 `<magpie_tool_call>` 单调流式状态机解析，显式保护围栏代码、行内反引号与 4 空格缩进代码（绝不误触工具），强制校验 `tool_choice` 与 `parallel_tool_calls: false`，同时清洗偶发泄露的 `<interaction_ask>`。
+- **真正生效的 ACP 多轮复用**：每轮正常结束后按 `(model, effort, instructions, tools, toolChoice, parallelToolCalls, responseFormat, 归一化 messages + assistantReply)` 的 SHA-256 缓存热会话；OpenAI Chat、Codex Responses 与 Anthropic `/v1/messages` 多轮工具回环均可精准命中同一 `sessionId`，**只发增量 delta**。
+- **严格校验与进程安全**：建会话前按实时模型目录校验 model/effort（未知模型返回 `400 UNKNOWN_MODEL` 而非静默回退）；ACP stdout 使用 `StringDecoder` 防多字节 UTF-8 跨块损坏；客户端取消（`499`）立即终止对应 ACP worker 零残留；`doubao-cli-bridge` 支持 `429 Retry-After`、写背压与首字前心跳保活。
 - **双后端（本机 `local` + 远端 `remote` 桥接）**：
   - **`local`**：在 `darwin-arm64` / `linux-x64` / `win32-x64` 上直接拉起 `doubao acp serve`。
   - **`remote`**：内置零依赖 **`doubao-cli-bridge`**（`bin/bridge.mjs`，Bearer Token 鉴权 HTTP+NDJSON），让没有原生二进制的 **`linux-arm64` Docker 容器**（如 Apple Silicon 上的 `magpie-claude`）或不希望保留豆包凭证的宿主机直接调用远端官方 CLI。

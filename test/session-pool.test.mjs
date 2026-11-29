@@ -36,6 +36,7 @@ if (args[0] === "model" && args[1] === "list") {
       models: [
         { id: "m-fast", name: "Fast Model", is_default: true, efforts: ["low", "high"], default_effort: "high" },
         { id: "m-pro", name: "Pro Model", is_default: false, efforts: ["medium", "max"], default_effort: "max" },
+        { id: "m-fail", name: "Config Failure Model", is_default: false, efforts: ["low"], default_effort: "low" },
       ]
     }
   }));
@@ -65,20 +66,21 @@ if (args[0] === "acp" && args[1] === "serve") {
       return;
     }
     if (msg.method === "session/new") {
-      send({
-        jsonrpc: "2.0",
-        id: msg.id,
-        result: {
-          sessionId: "sid-" + process.pid,
-          configOptions: [
-            { id: "model", category: "model", currentValue: "m-fast", options: [{ value: "m-fast" }, { value: "m-pro" }] },
-            { id: "reasoning_effort", category: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "high" }, { value: "max" }] },
-          ],
-        },
-      });
+      const result = { sessionId: "sid-" + process.pid };
+      if (process.env.FAKE_NO_OPTIONS !== "1") {
+        result.configOptions = [
+          { id: "model", category: "model", currentValue: "m-fast", options: [{ value: "m-fast" }, { value: "m-pro" }, { value: "m-fail" }] },
+          { id: "effort", category: "thought_level", currentValue: "high", options: [{ value: "low" }, { value: "medium" }, { value: "high" }, { value: "max" }] },
+        ];
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result });
       return;
     }
     if (msg.method === "session/set_config_option") {
+      if (msg.params.value === "m-fail" || msg.params.value === "medium") {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "config rejected" } });
+        return;
+      }
       configured[msg.params.configId] = msg.params.value;
       send({ jsonrpc: "2.0", id: msg.id, result: {} });
       return;
@@ -126,6 +128,15 @@ if (args[0] === "acp" && args[1] === "serve") {
         return;
       }
 
+      if (text.includes("STALL_TURN")) {
+        return;
+      }
+
+      if (text.includes("ABORT_TURN")) {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ABORT_READY" } } } });
+        return;
+      }
+
       // Emit reasoning + either tool call on turn 1 or final answer on turn 2
       send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking..." } } } });
       if (turnCount === 1 && text.includes("NEED_TOOL")) {
@@ -166,7 +177,7 @@ test("LocalAcpBackend reuses warm ACP session across turns and sends only delta 
     assert.equal(status.version, "2.38.4");
 
     const models = await backend.listModels();
-    assert.equal(models.length, 2);
+    assert.equal(models.length, 3);
     assert.equal(models[0].id, "m-fast");
 
     const tools = [{ type: "function", function: { name: "read_file", description: "read", parameters: { type: "object" } } }];
@@ -278,4 +289,170 @@ test("LocalAcpBackend enforces maxConcurrentTurns cap cleanly", async () => {
     await backend.close();
     cli.cleanup();
   }
+});
+
+test("LocalAcpBackend validates model and effort before creating a worker", async () => {
+  const cli = createFakeCli();
+  const backend = new LocalAcpBackend({
+    command: cli.command,
+    args: cli.args,
+    limits: { minFreeDiskBytes: 0, idleRuntimeMs: 0 },
+    reap: false,
+  });
+  const consume = async (model, effort) => {
+    for await (const _ of backend.streamTurn({ model, effort, messages: [{ role: "user", content: "hello" }] })) {}
+  };
+  try {
+    await assert.rejects(
+      () => consume("missing-model"),
+      (/** @type {any} */ err) => err.status === 400 && err.code === "UNKNOWN_MODEL",
+    );
+    await assert.rejects(
+      () => consume("m-pro", "turbo"),
+      (/** @type {any} */ err) => err.status === 400 && err.code === "UNKNOWN_EFFORT",
+    );
+  } finally {
+    await backend.close();
+    cli.cleanup();
+  }
+});
+
+test("LocalAcpBackend surfaces ACP configuration failures", async () => {
+  const cli = createFakeCli();
+  const backend = new LocalAcpBackend({
+    command: cli.command,
+    args: cli.args,
+    limits: { minFreeDiskBytes: 0, idleRuntimeMs: 0 },
+    reap: false,
+  });
+  try {
+    await assert.rejects(
+      async () => {
+        for await (const _ of backend.streamTurn({ model: "m-fail", effort: "low", messages: [{ role: "user", content: "hello" }] })) {}
+      },
+      (/** @type {any} */ err) => err.status === 502 && err.code === "ACP_CONFIG_FAILED",
+    );
+    await assert.rejects(
+      async () => {
+        for await (const _ of backend.streamTurn({ model: "m-pro", effort: "medium", messages: [{ role: "user", content: "hello" }] })) {}
+      },
+      (/** @type {any} */ err) => err.status === 502 && err.code === "ACP_CONFIG_FAILED",
+    );
+  } finally {
+    await backend.close();
+    cli.cleanup();
+  }
+});
+
+test("LocalAcpBackend rejects sessions without config options", async () => {
+  const cli = createFakeCli();
+  const backend = new LocalAcpBackend({
+    command: cli.command,
+    args: cli.args,
+    env: { FAKE_NO_OPTIONS: "1" },
+    limits: { minFreeDiskBytes: 0, idleRuntimeMs: 0 },
+    reap: false,
+  });
+  try {
+    await assert.rejects(
+      async () => {
+        for await (const _ of backend.streamTurn({ model: "m-fast", effort: "high", messages: [{ role: "user", content: "hello" }] })) {}
+      },
+      (/** @type {any} */ err) => err.status === 502 && err.code === "ACP_CONFIG_UNAVAILABLE",
+    );
+  } finally {
+    await backend.close();
+    cli.cleanup();
+  }
+});
+
+test("LocalAcpBackend terminates an aborted active turn immediately", async () => {
+  const cli = createFakeCli();
+  const backend = new LocalAcpBackend({
+    command: cli.command,
+    args: cli.args,
+    limits: { minFreeDiskBytes: 0, idleRuntimeMs: 0, stallTimeoutMs: 0, maxTurnMs: 0 },
+    reap: false,
+  });
+  const controller = new AbortController();
+  const consume = async () => {
+    for await (const ev of backend.streamTurn({
+      model: "m-fast",
+      messages: [{ role: "user", content: "ABORT_TURN" }],
+      signal: controller.signal,
+    })) {
+      if (ev.type === "text" && /** @type {any} */ (ev).text === "ABORT_READY") controller.abort();
+    }
+  };
+  try {
+    await assert.rejects(consume, (/** @type {any} */ err) => err.status === 499);
+    assert.equal(backend.pool.size, 0);
+  } finally {
+    await backend.close();
+    cli.cleanup();
+  }
+});
+
+test("removeAbortListener before pooling prevents completed-turn cancellation", async () => {
+  const cli = createFakeCli();
+  const backend = new LocalAcpBackend({
+    command: cli.command,
+    args: cli.args,
+    limits: { minFreeDiskBytes: 0, idleRuntimeMs: 0 },
+    reap: false,
+  });
+  const controller = new AbortController();
+  try {
+    let done;
+    for await (const ev of backend.streamTurn({
+      model: "m-fast",
+      messages: [{ role: "user", content: "NORMAL_TURN" }],
+      signal: controller.signal,
+    })) {
+      if (ev.type === "done") done = ev;
+    }
+    assert.ok(done);
+    controller.abort();
+    const entry = [...backend.pool.values()][0];
+    assert.ok(entry);
+    assert.equal(entry.runtime.closed, false);
+  } finally {
+    await backend.close();
+    cli.cleanup();
+  }
+});
+
+test("pool helpers enforce busy, replacement, and bounded eviction rules", async () => {
+  const backend = new LocalAcpBackend({ command: process.execPath, reap: false });
+  const makeEntry = (closed = false) => /** @type {any} */ ({
+    runtime: { closed, async close() { this.closed = true; } },
+    sessionId: "sid",
+    model: "m",
+    effort: "high",
+    lastUsedAt: 0,
+    busy: false,
+    allowedReadDir: null,
+  });
+  const first = makeEntry();
+  backend.pool.set("same", first);
+  first.busy = true;
+  assert.equal(backend.takeFromPool("same"), null);
+  first.busy = false;
+  first.runtime.closed = true;
+  assert.equal(backend.takeFromPool("same"), null);
+  backend.pool.set("same", makeEntry());
+  assert.ok(backend.takeFromPool("same"));
+
+  const previous = makeEntry();
+  const replacement = makeEntry();
+  backend.pool.set("key", previous);
+  backend.returnToPool("key", replacement);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(previous.runtime.closed, true);
+  assert.equal(backend.pool.get("key"), replacement);
+
+  backend.pool.clear();
+  for (let i = 0; i < 17; i++) backend.returnToPool(`k${i}`, makeEntry());
+  assert.equal(backend.pool.size, 16);
+  await backend.close();
 });

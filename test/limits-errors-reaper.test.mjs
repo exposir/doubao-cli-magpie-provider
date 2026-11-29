@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { BoundedText, ConcurrencyGate, envInt, RequestTiming, requireFreeDisk, validatePromptText } from "../lib/limits.mjs";
-import { DoubaoError, normalizeError, summarizeStderr, withErrorHint } from "../lib/errors.mjs";
-import { ModelCatalog, mapModelList, parseLastProtocolLine, resolveCliLaunch } from "../lib/cli.mjs";
-import { isPidAlive, signalProcessGroup } from "../lib/reaper.mjs";
+import { BoundedText, ConcurrencyGate, envInt, RequestTiming, requireFreeDisk, resolveLimits, validatePromptText } from "../lib/limits.mjs";
+import { DoubaoError, errorResponse, normalizeError, retryAfterSeconds, summarizeStderr, withErrorHint } from "../lib/errors.mjs";
+import { inspectCli, ModelCatalog, mapModelList, parseLastProtocolLine, resolveCliLaunch } from "../lib/cli.mjs";
+import { isPidAlive, MARKER_ENV, reapStaleChildren, signalProcessGroup } from "../lib/reaper.mjs";
 
 test("envInt, BoundedText UTF-8 truncation, and validatePromptText boundaries", () => {
   assert.equal(envInt("4", 2), 4);
@@ -97,4 +101,134 @@ test("errors normalization, stderr cleanup, ModelCatalog single-flight & fallbac
   assert.equal(isPidAlive(process.pid), true);
   assert.equal(isPidAlive(-1), false);
   signalProcessGroup(undefined, "SIGTERM");
+});
+
+test("error normalization preserves retry metadata and handles every error shape", async () => {
+  assert.equal(retryAfterSeconds({ status: 429, code: "TOO_MANY_TURNS" }), 1);
+  assert.equal(retryAfterSeconds({ status: 429, code: "DOUBAO_CAPACITY_EXCEEDED", retryAfter: " 7 " }), 7);
+  assert.equal(retryAfterSeconds({ status: 429, retryAfter: "bad" }), 1);
+  assert.equal(retryAfterSeconds({ status: 500 }), undefined);
+  assert.equal(normalizeError(new DoubaoError("x", 429, "DOUBAO_SESSION_BUSY")).retryAfter, 1);
+  assert.equal(normalizeError(new Error("boom")).status, 502);
+  assert.equal(normalizeError("boom").status, 502);
+  assert.equal(normalizeError({ code: -32603, message: "busy" }).status, 429);
+  assert.equal(normalizeError({ code: -32603, message: "internal" }).status, 502);
+  assert.equal(normalizeError({ code: -32000, message: "Unrelated" }).status, 401);
+  assert.equal(normalizeError({ code: "X", message: "bad", status: 999 }).status, 502);
+  assert.equal(normalizeError(new DOMException("abort", "AbortError")).code, "REQUEST_CANCELLED");
+  assert.equal(withErrorHint({ code: "DOUBAO_LOGIN_REQUIRED", message: "run doubao login" }).message, "run doubao login");
+  assert.equal(summarizeStderr("abcdef", 2), "ab...");
+  const response = errorResponse(new DoubaoError("busy", 429, "TOO_MANY_TURNS"));
+  assert.equal(response.headers.get("retry-after"), "1");
+});
+
+test("limits resolve environment overrides and disk guard edge branches", async () => {
+  const previous = {
+    turns: process.env.DOUBAO_MAGPIE_MAX_TURNS,
+    idle: process.env.DOUBAO_MAGPIE_IDLE_MS,
+    disk: process.env.DOUBAO_MAGPIE_MIN_FREE_DISK_MB,
+  };
+  try {
+    process.env.DOUBAO_MAGPIE_MAX_TURNS = "7";
+    process.env.DOUBAO_MAGPIE_IDLE_MS = "0";
+    process.env.DOUBAO_MAGPIE_MIN_FREE_DISK_MB = "0";
+    const limits = resolveLimits({ maxTurnMs: 123, stallTimeoutMs: 45, maxPromptBytes: 9000, maxAssistantBytes: 8000 });
+    assert.equal(limits.maxConcurrentTurns, 7);
+    assert.equal(limits.maxTurnMs, 123);
+    assert.equal(limits.stallTimeoutMs, 45);
+    assert.equal(limits.idleRuntimeMs, 0);
+    assert.equal(limits.minFreeDiskBytes, 0);
+    assert.equal(limits.maxPromptBytes, 9000);
+    assert.equal(limits.maxAssistantBytes, 8000);
+  } finally {
+    if (previous.turns === undefined) delete process.env.DOUBAO_MAGPIE_MAX_TURNS;
+    else process.env.DOUBAO_MAGPIE_MAX_TURNS = previous.turns;
+    if (previous.idle === undefined) delete process.env.DOUBAO_MAGPIE_IDLE_MS;
+    else process.env.DOUBAO_MAGPIE_IDLE_MS = previous.idle;
+    if (previous.disk === undefined) delete process.env.DOUBAO_MAGPIE_MIN_FREE_DISK_MB;
+    else process.env.DOUBAO_MAGPIE_MIN_FREE_DISK_MB = previous.disk;
+  }
+
+  await requireFreeDisk("/tmp", 1);
+  await requireFreeDisk("/tmp", 1, { probe: async () => { throw new Error("stat failed"); } });
+  const ac = new AbortController();
+  const pending = requireFreeDisk("/tmp", 1, {
+    signal: ac.signal,
+    probe: () => new Promise(() => {}),
+  });
+  ac.abort();
+  await assert.rejects(pending, (/** @type {any} */ err) => err.code === "REQUEST_CANCELLED");
+});
+
+test("CLI inspection, catalog fallback branches, and timed metrics are exercised", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  let now = 0;
+  const failedTiming = new RequestTiming("local", "m", () => now);
+  now = 1;
+  failedTiming.finish("failed");
+  assert.equal(warn.mock.callCount(), 1);
+
+  const dir = mkdtempSync(join(tmpdir(), "doubao-cli-probe-"));
+  const script = join(dir, "cli.mjs");
+  writeFileSync(script, `
+const command = process.argv[2];
+if (process.env.FAKE_VERSION_FAIL === "1" && command === "--version") {
+  console.error("version explosion");
+  process.exit(1);
+}
+if (command === "--version") { console.log("doubao 2.38.4"); process.exit(0); }
+if (process.env.FAKE_AUTH_FAIL === "1") { console.error("login_required"); process.exit(1); }
+if (command === "auth") { console.log("logged in uid: user_test"); process.exit(0); }
+if (command === "model") {
+  console.log(JSON.stringify({ result: { models: [{ id: "m1", efforts: ["high"], limit: { context: 4096, output: 512 } }] } }));
+  process.exit(0);
+}
+process.exit(2);
+`);
+  const launch = resolveCliLaunch({ command: process.execPath, args: [script] });
+  try {
+    const success = await inspectCli(launch);
+    assert.equal(success.loggedIn, true);
+    assert.equal(success.uid, "user_test");
+
+    const noAuth = await inspectCli({ ...launch, env: /** @type {any} */ ({ ...launch.env, FAKE_AUTH_FAIL: "1" }) });
+    assert.equal(noAuth.loggedIn, false);
+    await assert.rejects(
+      () => inspectCli({ ...launch, env: /** @type {any} */ ({ ...launch.env, FAKE_VERSION_FAIL: "1" }) }),
+      (/** @type {any} */ err) => err.code === "CLI_PROBE_FAILED",
+    );
+    const missing = await inspectCli(/** @type {any} */ ({ command: "/missing/doubao", args: [], env: {} }));
+    assert.equal(missing.installed, false);
+
+    const catalog = new ModelCatalog(launch, { ttlMs: 10, now: () => now });
+    const listed = await catalog.list({ force: true });
+    assert.deepEqual(listed[0].limit, { context: 4096, output: 512 });
+    now = 5;
+    assert.equal(await catalog.list(), listed);
+    now = 100;
+    assert.deepEqual(await catalog.list(), listed);
+    const fallbackCatalog = new ModelCatalog(launch, { fetcher: async () => { throw new Error("fetch failed"); } });
+    const fallback = await fallbackCatalog.list();
+    assert.ok(fallback.length >= 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reaper kills marked children whose owner is gone", async () => {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    detached: true,
+    env: { ...process.env, [MARKER_ENV]: "999999999" },
+    stdio: "ignore",
+  });
+  child.unref();
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    const reaped = reapStaleChildren(process.pid);
+    assert.ok(reaped >= 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(isPidAlive(child.pid), false);
+  } finally {
+    if (child.pid && isPidAlive(child.pid)) signalProcessGroup(child.pid, "SIGKILL");
+  }
 });

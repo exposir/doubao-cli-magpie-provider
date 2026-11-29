@@ -38,7 +38,7 @@ test("Magpie plugin exposes config, local & remote auth, models with tool_call=t
   assert.ok(m);
   assert.equal(m.tool_call, true);
   assert.equal(m.capabilities.toolcall, true);
-  assert.deepEqual(m.variants, ["low", "max"]);
+  assert.deepEqual(m.variants, { low: {}, max: {} });
 
   // 4. loader.fetch for /v1/chat/completions & /v1/responses
   const loaded = await hooks.auth.loader(async () => ({ type: "api", key: localAuth.key }));

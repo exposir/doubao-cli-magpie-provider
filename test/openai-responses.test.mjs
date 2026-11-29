@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { handleChatCompletions } from "../lib/openai.mjs";
+import { effortFromThinking, maybeLocalTitle, normalizeEffort } from "../lib/openai.mjs";
 import { handleResponses, responsesToChatRequest } from "../lib/responses.mjs";
 import { DoubaoError, errorResponse } from "../lib/errors.mjs";
 
@@ -10,6 +11,10 @@ function fakeBackend(events) {
       for (const ev of events) yield ev;
     },
   };
+}
+
+async function readSse(response) {
+  return await response.text();
 }
 
 test("Chat Completions handles streaming reasoning, text, tool_calls, and usage", async () => {
@@ -114,4 +119,242 @@ test("early stream errors surface proper HTTP status and actionable hints", asyn
   assert.equal(rateRes.status, 429);
   const rateJson = await rateRes.json();
   assert.match(rateJson.error.message, /avoid tight retry loops/i);
+});
+
+test("effort and title helpers map thinking budgets and edge shapes", () => {
+  assert.equal(normalizeEffort(3), "low");
+  assert.equal(normalizeEffort(8), "auto");
+  assert.equal(normalizeEffort(" high "), "high");
+  assert.equal(normalizeEffort({}), undefined);
+  for (const [budget, expected] of [[100, "low"], [2_000, "medium"], [8_000, "high"], [32_000, "xhigh"], [100_000, "max"]]) {
+    assert.equal(effortFromThinking({ type: "enabled", budget_tokens: budget }), expected);
+  }
+  assert.equal(effortFromThinking({ type: "enabled", effort: "max" }), "max");
+  assert.equal(effortFromThinking({ type: "disabled" }), undefined);
+  assert.equal(effortFromThinking({ type: "enabled" }), "high");
+  assert.equal(effortFromThinking("bad"), undefined);
+
+  assert.equal(maybeLocalTitle(null), null);
+  assert.equal(maybeLocalTitle({ messages: "bad" }), null);
+  assert.equal(maybeLocalTitle({ messages: [], tools: [{ type: "function" }] }), null);
+  assert.equal(maybeLocalTitle({ messages: [{ role: "system", content: "hello" }, { role: "user", content: [{ type: "text", text: "array title" }] }] }), null);
+  assert.equal(
+    maybeLocalTitle({ messages: [{ role: "system", content: "short title for this thread" }, { role: "user", content: [{ type: "text", text: "  spaced   title " }] }] }),
+    "spaced title",
+  );
+});
+
+test("Chat API validates requests, disables local title, and carries usage options", async () => {
+  for (const body of [null, {}, { messages: [] }, { model: "m" }]) {
+    const res = await handleChatCompletions(fakeBackend([]), body);
+    assert.equal(res.status, 400);
+  }
+
+  const titleBackend = { async *streamTurn() { throw new Error("must not call backend"); } };
+  await assert.rejects(() => handleChatCompletions(titleBackend, {
+    model: "m",
+    stream: false,
+    messages: [{ role: "system", content: "Generate a concise title" }, { role: "user", content: "title" }],
+  }, { localTitle: false }), /must not call backend/);
+
+  const streamTitle = await handleChatCompletions(fakeBackend([]), {
+    model: "m",
+    stream: true,
+    stream_options: { include_usage: false },
+    messages: [{ role: "system", content: "Generate a concise title" }, { role: "user", content: "hello title" }],
+  });
+  const titleSse = await readSse(streamTitle);
+  assert.doesNotMatch(titleSse, /"usage"/);
+
+  const normal = await handleChatCompletions(fakeBackend([
+    { type: "text", text: "ok" },
+    { type: "done", content: "ok", reasoning: "", toolCalls: [] },
+  ]), {
+    model: "m",
+    stream: true,
+    stream_options: { include_usage: false },
+    thinking: { type: "enabled", budget_tokens: 2_000 },
+    messages: [{ role: "user", content: "hello" }],
+  });
+  const normalSse = await readSse(normal);
+  assert.match(normalSse, /"content":"ok"/);
+  assert.doesNotMatch(normalSse, /"usage"/);
+});
+
+test("Chat API enforces tool policies in non-streaming and streaming modes", async () => {
+  const calls = [
+    { id: "a", type: "function", function: { name: "one", arguments: "{}" } },
+    { id: "b", type: "function", function: { name: "two", arguments: "{}" } },
+  ];
+  const nonstream = await handleChatCompletions(fakeBackend([
+    { type: "done", content: "", reasoning: "", toolCalls: calls },
+  ]), {
+    model: "m",
+    stream: false,
+    parallel_tool_calls: false,
+    messages: [{ role: "user", content: "tools" }],
+  });
+  const json = await nonstream.json();
+  assert.equal(json.choices[0].message.tool_calls.length, 1);
+  assert.equal(json.choices[0].finish_reason, "tool_calls");
+
+  await assert.rejects(
+    () => handleChatCompletions(fakeBackend([{ type: "done", content: "none", reasoning: "", toolCalls: [] }]), {
+      model: "m",
+      stream: false,
+      tool_choice: "required",
+      messages: [{ role: "user", content: "force" }],
+    }),
+    (/** @type {any} */ err) => err.code === "TOOL_CHOICE_VIOLATION",
+  );
+
+  const streamViolation = await handleChatCompletions(fakeBackend([
+    { type: "done", content: "none", reasoning: "", toolCalls: [] },
+  ]), {
+    model: "m",
+    stream: true,
+    tool_choice: { type: "function", function: { name: "one" } },
+    messages: [{ role: "user", content: "force" }],
+  });
+  const violationSse = await readSse(streamViolation);
+  assert.match(violationSse, /"TOOL_CHOICE_VIOLATION"/);
+  assert.match(violationSse, /data: \[DONE\]/);
+});
+
+test("Chat API streams late failures and cancels upstream work", async () => {
+  const lateBody = {
+    async *streamTurn() {
+      yield { type: "text", text: "before" };
+      throw new DoubaoError("late failure", 502, "LATE_FAILURE");
+    },
+  };
+  const lateResponse = await handleChatCompletions(lateBody, { model: "m", stream: true, messages: [{ role: "user", content: "x" }] });
+  const lateSse = await readSse(lateResponse);
+  assert.match(lateSse, /"content":"before"/);
+  assert.match(lateSse, /"LATE_FAILURE"/);
+
+  /** @type {AbortSignal | undefined} */
+  let signal;
+  const waiting = {
+    async *streamTurn(req) {
+      signal = req.signal;
+      yield { type: "text", text: "first" };
+      await new Promise((resolve) => /** @type {AbortSignal} */ (signal).addEventListener("abort", resolve, { once: true }));
+      throw Object.assign(new Error("aborted"), { name: "AbortError" });
+    },
+  };
+  const response = await handleChatCompletions(waiting, { model: "m", stream: true, messages: [{ role: "user", content: "x" }] });
+  const reader = response.body.getReader();
+  await reader.read();
+  await reader.cancel();
+  assert.equal(signal?.aborted, true);
+});
+
+test("Responses translation covers invalid items, bare tools, and thinking efforts", () => {
+  assert.throws(() => responsesToChatRequest(null), (/** @type {any} */ err) => err.code === "INVALID_REQUEST");
+  assert.throws(() => responsesToChatRequest({}), (/** @type {any} */ err) => err.code === "INVALID_REQUEST");
+  assert.throws(() => responsesToChatRequest({ model: "m", input: 4 }), (/** @type {any} */ err) => err.code === "INVALID_REQUEST");
+  assert.throws(
+    () => responsesToChatRequest({ model: "m", input: [null, { type: "reasoning" }, { role: "tool", content: "x" }] }),
+    (/** @type {any} */ err) => err.code === "INVALID_REQUEST",
+  );
+  const translated = responsesToChatRequest({
+    model: "m",
+    input: "x",
+    tools: [
+      { type: "web_search" },
+      { type: "function", function: { name: "direct", description: "d", parameters: { type: "object" } } },
+      { type: "function", name: "bare", description: "b", parameters: { type: "object" } },
+    ],
+    thinking: { type: "enabled", budget_tokens: 32_000 },
+  });
+  assert.equal(translated.reasoning_effort, "xhigh");
+  assert.equal(translated.tools.length, 2);
+});
+
+test("Responses API validates failures and handles non-streaming title/reasoning/tools", async () => {
+  for (const body of [null, {}, { model: "m", input: 1 }]) {
+    const response = await handleResponses(fakeBackend([]), body);
+    assert.equal(response.status, 400);
+  }
+
+  const titleBody = {
+    model: "m",
+    stream: false,
+    instructions: "Generate a concise title",
+    input: "Short title target",
+  };
+  const title = await handleResponses(fakeBackend([]), titleBody);
+  const titleJson = await title.json();
+  assert.equal(titleJson.output[0].content[0].text, "Short title target");
+
+  const titleStream = await handleResponses(fakeBackend([]), { ...titleBody, stream: true });
+  const titleSse = await readSse(titleStream);
+  assert.match(titleSse, /response\.output_text\.delta/);
+
+  const calls = [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{\"x\":1}" } }];
+  const normal = await handleResponses(fakeBackend([
+    { type: "done", content: "done", reasoning: "thought", toolCalls: calls },
+  ]), {
+    model: "m",
+    stream: false,
+    input: "tool",
+  });
+  const normalJson = await normal.json();
+  assert.equal(normalJson.output[0].type, "reasoning");
+  assert.equal(normalJson.output.some((item) => item.type === "message"), true);
+  assert.equal(normalJson.output.some((item) => item.type === "function_call"), true);
+  assert.equal(normalJson.usage.output_tokens_details.reasoning_tokens, 0);
+});
+
+test("Responses tool policy violations and late failures are explicit", async () => {
+  await assert.rejects(
+    () => handleResponses(fakeBackend([{ type: "done", content: "none", reasoning: "", toolCalls: [] }]), {
+      model: "m",
+      stream: false,
+      tool_choice: "required",
+      input: "force",
+    }),
+    (/** @type {any} */ err) => err.code === "TOOL_CHOICE_VIOLATION",
+  );
+
+  const streamViolation = await handleResponses(fakeBackend([
+    { type: "done", content: "none", reasoning: "", toolCalls: [] },
+  ]), {
+    model: "m",
+    stream: true,
+    tool_choice: { type: "function", name: "lookup" },
+    input: "force",
+  });
+  const violationSse = await readSse(streamViolation);
+  assert.match(violationSse, /response\.failed/);
+  assert.match(violationSse, /TOOL_CHOICE_VIOLATION/);
+
+  const late = {
+    async *streamTurn() {
+      yield { type: "text", text: "before" };
+      throw new DoubaoError("late response failure", 502, "LATE_FAILURE");
+    },
+  };
+  const lateSse = await readSse(await handleResponses(late, { model: "m", stream: true, input: "x" }));
+  assert.match(lateSse, /response\.output_text\.delta/);
+  assert.match(lateSse, /response\.failed/);
+});
+
+test("Responses cancellation aborts the upstream signal", async () => {
+  /** @type {AbortSignal | undefined} */
+  let signal;
+  const backend = {
+    async *streamTurn(req) {
+      signal = req.signal;
+      yield { type: "text", text: "first" };
+      await new Promise((resolve) => /** @type {AbortSignal} */ (signal).addEventListener("abort", resolve, { once: true }));
+      throw Object.assign(new Error("aborted"), { name: "AbortError" });
+    },
+  };
+  const response = await handleResponses(backend, { model: "m", stream: true, input: "x" });
+  const reader = response.body.getReader();
+  await reader.read();
+  await reader.cancel();
+  assert.equal(signal?.aborted, true);
 });

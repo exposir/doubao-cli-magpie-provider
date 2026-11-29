@@ -25,12 +25,13 @@ export function buildModelsView(models) {
     npm: "@ai-sdk/openai-compatible",
     also: ["@ai-sdk/openai"],
     api: { id: m.id, url: `${VIRTUAL_ORIGIN}/v1`, npm: "@ai-sdk/openai-compatible" },
-    limit: { context: 262144, output: 32768 },
+    ...(m.limit ? { limit: m.limit } : {}),
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     reasoning: true,
     tool_call: true,
-    toolCallEmulated: true,
-    variants: Array.isArray(m.efforts) ? m.efforts : [],
+    variants: Object.fromEntries(
+      (Array.isArray(m.efforts) ? m.efforts : []).map((effort) => [effort, {}]),
+    ),
     modalities: { input: ["text", "image"], output: ["text"] },
     capabilities: {
       reasoning: true,
@@ -236,10 +237,12 @@ export default async function DoubaoCliMagpiePlugin(input = {}) {
 
     provider: {
       id: PROVIDER_ID,
-      async models(provider, auth) {
+      async models(provider, ctx) {
         try {
+          const auth = ctx && typeof ctx === "object" && "auth" in ctx ? ctx.auth : ctx;
+          const signal = ctx && typeof ctx === "object" && "signal" in ctx ? ctx.signal : undefined;
           const backend = backendFor(auth);
-          const list = await backend.listModels();
+          const list = await backend.listModels({ signal });
           return list.length > 0 ? buildModelsView(list) : (provider?.models || buildModelsView(FALLBACK_MODELS));
         } catch {
           return provider?.models || buildModelsView(FALLBACK_MODELS);
