@@ -1,0 +1,53 @@
+{
+  "name": "doubao-cli-magpie-provider",
+  "version": "0.1.0",
+  "description": "Doubao CLI (ACP) provider plugin for Magpie: client-owned tool calling, real session reuse, local stdio & remote HTTP bridge",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./bridge": "./bin/bridge.mjs"
+  },
+  "bin": {
+    "doubao-cli-bridge": "./bin/bridge.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "index.mjs",
+    "bin/",
+    "lib/",
+    "README.md",
+    "README.zh-CN.md",
+    "docs/",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "DOUBAO_LIVE=0 node --test test/*.test.mjs",
+    "test:coverage": "DOUBAO_LIVE=0 node --test --experimental-test-coverage --test-coverage-include='lib/*.mjs' --test-coverage-include='index.mjs' --test-coverage-include='bin/*.mjs' test/*.test.mjs",
+    "test:live": "DOUBAO_LIVE=1 node --test test/*.test.mjs",
+    "bridge": "node bin/bridge.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.9.3"
+  },
+  "license": "MIT",
+  "author": "exposir",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/exposir/doubao-cli-magpie-provider.git"
+  },
+  "keywords": [
+    "magpie",
+    "opencode",
+    "opencode-plugin",
+    "doubao",
+    "doubao-cli",
+    "acp",
+    "provider",
+    "openai-compatible"
+  ]
+}
