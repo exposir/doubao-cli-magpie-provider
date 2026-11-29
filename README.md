@@ -10,12 +10,15 @@
 
 Existing Magpie Doubao plugins either automate the macOS/Windows desktop GUI via DevTools (1 concurrent request, no Linux/Docker) or scrape unofficial `doubao.com` web cookies (prone to `710022004` captcha cooldowns, forced 1-turn serial execution, and missing CLI catalog models).
 
-`doubao-cli-magpie-provider` connects Magpie directly to the official **`@bytedance/doubao-cli`** over **ACP v1 (`doubao acp serve`)** while keeping **100% of tool execution on the caller side** (Claude Code, Codex, OpenCode, or any OpenAI / Responses client):
+`doubao-cli-magpie-provider` connects Magpie directly to the official **`@bytedance/doubao-cli`** over **ACP v1 (`doubao acp serve`)** while keeping **100% of tool execution on the caller side** (Claude Code, Codex, OpenCode, DeepSeek Harness `dsh`, or any OpenAI / Responses client):
 
 - **Official CLI channel**: Uses your `doubao login` session and Doubao CLI's native runtime — no web cookie scraping, no browser automation, no desktop app windows, and up to 4 concurrent turns by default.
-- **100% client-owned tool execution**: Runs `doubao acp serve` inside an isolated read-only empty directory (`0555`) and denies all built-in tool permissions (except `Read` on the current turn's private temp image directory). Client `tools[]` are bridged via a strict monotonic streaming `<magpie_tool_call>` parser that tracks fenced, inline-backtick, and indented code blocks so code examples never trigger tool calls, and enforces `tool_choice` and `parallel_tool_calls: false`.
-- **True ACP session reuse**: After turn *N* completes, the live ACP session is indexed by the SHA-256 fingerprint of `(model, effort, instructions, tools, toolChoice, parallelToolCalls, responseFormat, canonical messages + assistantReply)`. Turn *N+1* hits the same warm ACP session across OpenAI Chat, Codex Responses, and Anthropic `/v1/messages` tool loops, sending **only the new user / tool-result delta**.
-- **Strict model & lifecycle guarantees**: Validates requested models/efforts against the live Doubao CLI catalog (returning `400 UNKNOWN_MODEL` instead of silently falling back), uses `StringDecoder` for split multi-byte UTF-8, immediately terminates canceled ACP workers on client disconnect (`499`), and sends `Retry-After` on `429` plus pre-first-event heartbeats and backpressure handling in `doubao-cli-bridge`.
+- **100% client-owned tool execution**: Runs `doubao acp serve` inside an isolated read-only empty directory (`0555`) and denies all built-in tool permissions (except `Read` on the current turn's private temp image directory). Client `tools[]` are bridged via a chunk-invariant, monotonic streaming `<magpie_tool_call>` parser that protects fenced, inline-backtick, and indented code blocks across arbitrary chunk splits, validates PNG/JPEG/GIF/WEBP image headers before writing to disk, and enforces `tool_choice` and `parallel_tool_calls: false`.
+- **True ACP session reuse**: After turn *N* completes, the live ACP session is indexed by the SHA-256 fingerprint of `(model, effort, instructions, tools, toolChoice, parallelToolCalls, responseFormat, canonical messages + image digests + assistantReply)`. Turn *N+1* hits the same warm ACP session across OpenAI Chat, Codex Responses (including mixed assistant text + `function_call` turns), and Anthropic `/v1/messages` tool loops, sending **only the new user / tool-result delta**.
+- **Strict model, error & lifecycle guarantees**:
+  - Validates requested models/efforts against the live Doubao CLI catalog (returning `400 UNKNOWN_MODEL` / `UNKNOWN_EFFORT` instead of silently falling back), supports `X-Magpie-Effort` and `Request.signal`, and normalizes both Chat and Responses `json_schema` formats.
+  - Uses `StringDecoder` for split multi-byte UTF-8, tracks both active and idle ACP workers so `close()` / `SIGTERM` cancels in-flight turns cleanly without waiting for `SIGKILL`, and defers pool checkout until prompt/image admission passes so failed follow-ups never orphan warm workers.
+  - Preserves exact `status`, `code`, `type`, and `retry_after` across HTTP, NDJSON, and mid-stream SSE errors, detects premature upstream EOF (`502 UPSTREAM_TRUNCATED`), and enforces connect/response/read-idle timeouts and frame bounds in `RemoteBridgeBackend` (exiting immediately on `done` without waiting for TCP EOF).
 - **Dual backends (`local` + `remote` HTTP bridge)**:
   - **`local`**: Directly spawns `doubao acp serve` on `darwin-arm64`, `linux-x64`, and `win32-x64`.
   - **`remote`**: Ships `doubao-cli-bridge` (`bin/bridge.mjs`) so **`linux-arm64` Docker containers** (where Doubao CLI has no native binary) or zero-credential workstations can connect over authenticated HTTP + NDJSON using standard `fetch()`.
@@ -63,6 +66,40 @@ npx doubao-cli-bridge
 Forward the port if the bridge runs on a remote server (e.g. `ssh -N -L 18421:127.0.0.1:18421 <host>`), then in Magpie pick **"Remote Doubao CLI Bridge (HTTP + Token)"** and enter:
 - Bridge URL: `http://host.docker.internal:18421` (from Docker) or `http://127.0.0.1:18421`
 - Bearer Token: your `DOUBAO_BRIDGE_TOKEN`
+
+> **Deployment tip**: When running `doubao-cli-bridge` under `systemd`, prefer a dedicated non-root user that owns only the Doubao CLI login directory and temp space.
+
+### Option C: Exposing models in DeepSeek Harness (`dsh` / Paseo)
+
+Add a `magpie-doubao` provider block pointing to your Magpie gateway (`http://127.0.0.1:3426/v1`) in `~/.dsh/profiles/paseo/cordis.patch.yml` (with a small explicit `retryPolicy` so `dsh` does not stack retries on top of Magpie):
+
+```yaml
+magpie-doubao:
+  displayName: Doubao CLI · Magpie
+  api: openai-completions
+  baseURL: http://127.0.0.1:3426/v1
+  apiKeyEnv: MAGPIE_API_KEY
+  reasoning: max
+  compat:
+    supportsDeveloperRole: false
+    maxTokensField: max_tokens
+  models:
+    - id: doubao-cli/person-deepseek-v4-1-flash-261017
+      name: DeepSeek V4.1 Flash
+      contextWindow: 256000
+      maxTokens: 65536
+      input: [ text, image ]
+      reasoningEfforts: { off: , low: low, medium: medium, high: high, xhigh: xhigh, max: max }
+    - id: doubao-cli/5
+      name: Doubao 2.1 Pro
+      contextWindow: 256000
+      maxTokens: 65536
+      input: [ text, image ]
+      reasoningEfforts: { off: , low: low, medium: medium, high: high, max: high }
+  retryPolicy:
+    mode: normal
+    maxRetries: 2
+```
 
 ## Environment variables
 
