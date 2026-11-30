@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { LocalAcpBackend, isAllowedImageRead } from "../lib/session-pool.mjs";
+import { LocalAcpBackend, isAllowedImageRead, selectPermissionOutcome } from "../lib/session-pool.mjs";
 import { TOOL_CLOSE, TOOL_OPEN } from "../lib/tool-protocol.mjs";
 
 /**
@@ -96,7 +96,15 @@ if (args[0] === "acp" && args[1] === "serve") {
           jsonrpc: "2.0",
           id: 9001,
           method: "session/request_permission",
-          params: { sessionId: sid, toolCall: { kind: "execute", title: "Bash", rawInput: { command: "rm -rf /" } } },
+          params: {
+            sessionId: sid,
+            toolCall: { kind: "execute", title: "Bash", rawInput: { command: "rm -rf /" } },
+            options: [
+              { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+              { optionId: "reject", kind: "reject_once", name: "Reject" },
+              { optionId: "reject_and_stop", kind: "reject_once", name: "Reject and stop" },
+            ],
+          },
         });
         permOutcome = await p;
         const opt = permOutcome?.outcome?.optionId;
@@ -112,7 +120,14 @@ if (args[0] === "acp" && args[1] === "serve") {
           jsonrpc: "2.0",
           id: 9002,
           method: "session/request_permission",
-          params: { sessionId: sid, toolCall: { kind: "read", title: "Read", rawInput: { file_path: m ? m[1] : "/etc/passwd" } } },
+          params: {
+            sessionId: sid,
+            toolCall: { kind: "read", title: "Read", rawInput: { file_path: m ? m[1] : "/etc/passwd" } },
+            options: [
+              { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+              { optionId: "reject", kind: "reject_once", name: "Reject" },
+            ],
+          },
         });
         permOutcome = await p;
         const opt = permOutcome?.outcome?.optionId;
@@ -238,7 +253,34 @@ test("LocalAcpBackend hard-denies built-in Bash but allows Read ONLY inside priv
     })) {
       if (ev.type === "done") bashDone = ev;
     }
-    assert.equal(bashDone.content, "PERM=reject_once");
+    assert.equal(bashDone.content, "PERM=reject");
+
+    // Verify selectPermissionOutcome matches advertised optionIds across Doubao CLI shapes
+    assert.deepEqual(
+      selectPermissionOutcome({
+        toolCall: { kind: "execute" },
+        options: [
+          { optionId: "allow_once", kind: "allow_once" },
+          { optionId: "reject_once", kind: "reject_once" },
+        ],
+      }, null),
+      { outcome: { outcome: "selected", optionId: "reject_once" } },
+    );
+    assert.deepEqual(
+      selectPermissionOutcome({
+        toolCall: { kind: "execute" },
+        options: [
+          { optionId: "allow_once", kind: "allow_once" },
+          { optionId: "reject_and_stop", kind: "reject_once" },
+          { optionId: "skip", kind: "reject_once" },
+        ],
+      }, null),
+      { outcome: { outcome: "selected", optionId: "skip" } },
+    );
+    assert.deepEqual(
+      selectPermissionOutcome({ toolCall: { kind: "execute" }, options: [] }, null),
+      { outcome: { outcome: "cancelled" } },
+    );
 
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     let imgDone;
