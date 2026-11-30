@@ -108,7 +108,8 @@ export function createBridgeServer(opts = {}) {
 
       if (req.method === "GET" && url.pathname === "/health") {
         const status = await backend.authStatus({ signal: abort.signal });
-        sendJson(200, { ok: Boolean(status.installed && status.loggedIn), ...status });
+        const metrics = typeof backend.getMetrics === "function" ? backend.getMetrics() : undefined;
+        sendJson(200, { ok: Boolean(status.installed && status.loggedIn), ...status, ...(metrics ? { metrics } : {}) });
         return;
       }
 

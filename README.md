@@ -18,7 +18,7 @@ Existing Magpie Doubao plugins either automate the macOS/Windows desktop GUI via
 - **Strict model, error & lifecycle guarantees**:
   - Validates requested models/efforts against the live Doubao CLI catalog (returning `400 UNKNOWN_MODEL` / `UNKNOWN_EFFORT`), rejects empty/whitespace Responses `input` with `400`, supports `X-Magpie-Effort` and `Request.signal`, normalizes both Chat and Responses `json_schema` formats, resets alternating Responses reasoning blocks cleanly, and maps upstream `stopReason: "max_tokens"` to Chat `finish_reason: "length"` and Responses `status: "incomplete"`.
   - Uses `StringDecoder` for split multi-byte UTF-8, filters ACP notifications by `sessionId`, catches parser errors into single-commit terminal failures (zero unhandled rejections), tracks both active and idle ACP workers so `close()` / `SIGTERM` cancels in-flight turns cleanly, and closes tainted workers before yielding `done`.
-  - Preserves exact `status`, `code`, `type`, and `retry_after` across HTTP, NDJSON, and mid-stream SSE errors, detects premature upstream EOF (`502 UPSTREAM_TRUNCATED`), enforces per-line 16 MiB NDJSON bounds, and enforces an independent **first semantic event watchdog** (`DOUBAO_MAGPIE_FIRST_EVENT_MS`, default `90s`) in both `LocalAcpBackend` and `RemoteBridgeBackend` so `: keep-alive` heartbeats cannot mask a silent hung upstream.
+  - Preserves exact `status`, `code`, `type`, and `retry_after` across HTTP, NDJSON, and mid-stream SSE errors, detects premature upstream EOF (`502 UPSTREAM_TRUNCATED`) and truncated tool-call-only fragments (`502 UPSTREAM_TRUNCATED_TOOL_CALL`), enforces per-line 16 MiB NDJSON bounds, exposes live per-model convergence & anomaly counters on Bridge `GET /health` alongside structured `[doubao-magpie] alert` logs, and enforces an independent **first semantic event watchdog** (`DOUBAO_MAGPIE_FIRST_EVENT_MS`, default `90s`) in both `LocalAcpBackend` and `RemoteBridgeBackend` so `: keep-alive` heartbeats cannot mask a silent hung upstream.
 - **Dual backends (`local` + `remote` HTTP bridge)**:
   - **`local`**: Directly spawns `doubao acp serve` on `darwin-arm64`, `linux-x64`, and `win32-x64`.
   - **`remote`**: Ships `doubao-cli-bridge` (`bin/bridge.mjs`) so **`linux-arm64` Docker containers** (where Doubao CLI has no native binary) or zero-credential workstations can connect over authenticated HTTP + NDJSON using standard `fetch()`.
@@ -115,6 +115,7 @@ magpie-doubao:
 | `DOUBAO_MAGPIE_FIRST_EVENT_MS` | `90000` (90s) | Max wait for first semantic event (`reasoning`/`text`/`done`); heartbeats do not reset it (`0` disables) |
 | `DOUBAO_MAGPIE_STALL_MS` | `600000` (10m) | Post-first-event silence watchdog (`0` disables) |
 | `DOUBAO_MAGPIE_IDLE_MS` | `300000` (5m) | Idle ACP worker reclamation (`0` disables) |
+| `DOUBAO_MAGPIE_MAX_SESSION_TURNS` | `12` | Proactive warm ACP session rotation cap to curb long-horizon drift (`0` disables) |
 | `DOUBAO_MAGPIE_MIN_FREE_DISK_MB` | `512` | Minimum free disk space before starting a turn (`0` disables) |
 
 ## Practical fit & known boundaries

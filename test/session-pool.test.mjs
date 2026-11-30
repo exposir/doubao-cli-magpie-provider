@@ -181,6 +181,12 @@ if (args[0] === "acp" && args[1] === "serve") {
         return;
       }
 
+      if (text.includes("TRUNCATED_TOOL_TURN")) {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "<tool_call" } } } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        return;
+      }
+
       // Emit reasoning + either tool call on turn 1 or final answer on turn 2
       send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking..." } } } });
       if (turnCount === 1 && text.includes("NEED_TOOL")) {
@@ -739,6 +745,65 @@ test("LocalAcpBackend enforces firstEventTimeoutMs and protects early stop from 
     }
     assert.ok(doneEv);
     assert.equal(doneEv.toolCalls.length, 1);
+  } finally {
+    await backend.close();
+    cli.cleanup();
+  }
+});
+
+test("LocalAcpBackend rotates warm sessions at maxSessionTurns, fails closed on truncated tool tag, and tracks metrics", async () => {
+  const cli = createFakeCli();
+  const backend = new LocalAcpBackend({
+    command: cli.command,
+    args: cli.args,
+    limits: { minFreeDiskBytes: 0, idleRuntimeMs: 60_000, maxSessionTurns: 2 },
+    reap: false,
+  });
+  const tools = [{ type: "function", function: { name: "read_file", description: "read", parameters: { type: "object" } } }];
+  try {
+    // 1. Truncated tool-tag-only reply fails closed with 502 UPSTREAM_TRUNCATED_TOOL_CALL
+    await assert.rejects(
+      async () => {
+        for await (const _ of backend.streamTurn({
+          model: "m-fast",
+          messages: [{ role: "user", content: "TRUNCATED_TOOL_TURN" }],
+          tools,
+        })) {}
+      },
+      (/** @type {any} */ err) => err.status === 502 && err.code === "UPSTREAM_TRUNCATED_TOOL_CALL",
+    );
+    assert.equal(backend.pool.size, 0);
+
+    // 2. Warm session reuses on turn 2, then proactively rotates after reaching maxSessionTurns=2
+    let d1;
+    for await (const ev of backend.streamTurn({ model: "m-fast", messages: [{ role: "user", content: "turn1" }] })) {
+      if (ev.type === "done") d1 = ev;
+    }
+    assert.equal(d1.reusedSession, false);
+    assert.equal(backend.pool.size, 1);
+
+    let d2;
+    for await (const ev of backend.streamTurn({
+      model: "m-fast",
+      messages: [
+        { role: "user", content: "turn1" },
+        { role: "assistant", content: d1.content },
+        { role: "user", content: "turn2" },
+      ],
+    })) {
+      if (ev.type === "done") d2 = ev;
+    }
+    assert.equal(d2.reusedSession, true);
+    assert.equal(backend.pool.size, 0, "worker must be proactively rotated once maxSessionTurns is reached");
+
+    const snap = backend.getMetrics();
+    assert.equal(snap.totalTurns, 3);
+    assert.equal(snap.reusedSessions, 1);
+    assert.equal(snap.rotatedSessions, 1);
+    assert.equal(snap.truncatedToolCalls, 1);
+    assert.equal(snap.errors, 1);
+    assert.equal(snap.byModel["m-fast"].turns, 3);
+    assert.equal(snap.byModel["m-fast"].lastErrorCode, "UPSTREAM_TRUNCATED_TOOL_CALL");
   } finally {
     await backend.close();
     cli.cleanup();

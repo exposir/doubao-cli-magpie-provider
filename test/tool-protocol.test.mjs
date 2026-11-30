@@ -632,4 +632,10 @@ test("parser handles deep JSON safely, generalized close tags, XML name attribut
   pBadArgs.finish();
   assert.equal(pBadArgs.toolCalls.length, 0);
   assert.equal(pBadArgs.hadAnomaly, true);
+
+  // Truncated half-open `<tool_call` fragment at EOF marks truncatedToolTag = true
+  const pHalf = parserFixture();
+  assert.equal(pHalf.push("<tool_call") + pHalf.finish(), "<tool_call");
+  assert.equal(pHalf.truncatedToolTag, true);
+  assert.equal(pHalf.hadAnomaly, true);
 });

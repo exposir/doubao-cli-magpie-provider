@@ -11,7 +11,7 @@
 
 ## Offline suites
 
-74 offline unit tests (plus 1 live E2E test gated by `DOUBAO_LIVE=1`, 75 total), verified at **95.52% lines / 87.04% branches / 93.48% functions** V8 coverage across `index.mjs`, `bin/*.mjs`, and `lib/*.mjs` (tested on Node 26 `darwin-arm64` and Node 22 `linux-x64` / `linux-arm64`):
+76 offline unit tests (plus 1 live E2E test gated by `DOUBAO_LIVE=1`, 77 total), verified at **>=95% lines / >=85% branches** V8 coverage across `index.mjs`, `bin/*.mjs`, and `lib/*.mjs` (tested on Node 26 `darwin-arm64` and Node 22 `linux-x64` / `linux-arm64`):
 
 | File | Covers |
 | --- | --- |

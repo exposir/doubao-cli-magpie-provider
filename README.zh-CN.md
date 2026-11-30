@@ -18,7 +18,7 @@
 - **严格校验、错误保真与进程安全**：
   - 建会话前按实时模型目录校验 model/effort（返回 `400 UNKNOWN_MODEL` / `UNKNOWN_EFFORT`），拦截空白 Responses `input`（`400`），支持 `X-Magpie-Effort` 头兜底、`Request.signal` 透传、Chat/Responses 双形态 `json_schema` 归一化、交替推理段防重复，以及上游 `stopReason: "max_tokens"` 映射为 Chat `finish_reason: "length"` 与 Responses `status: "incomplete"`；
   - ACP stdout 使用 `StringDecoder` 与按行 16 MiB 上限，按 `sessionId` 过滤通知，全量捕获解析异常防未处理拒绝退出进程；热 worker 延后至准入与磁盘检查后才从池中领出，统一追踪活跃与空闲 worker，`close()` / `SIGTERM` 主动取消并回收在途轮次；
-  - 跨 HTTP / NDJSON / SSE 完整保留错误 `status`、`code`、`type` 与 `retry_after`，拦截上游无 `done` 提前 EOF（`502 UPSTREAM_TRUNCATED`）；本机与远端桥接均内置独立**首语义事件看门狗**（`DOUBAO_MAGPIE_FIRST_EVENT_MS`，默认 `90s`），`: keep-alive` 心跳不会掩盖上游长时间静默挂起。
+  - 跨 HTTP / NDJSON / SSE 完整保留错误 `status`、`code`、`type` 与 `retry_after`，拦截上游无 `done` 提前 EOF（`502 UPSTREAM_TRUNCATED`）与仅输出半截 `<tool_call` 残片（`502 UPSTREAM_TRUNCATED_TOOL_CALL`）；按 `DOUBAO_MAGPIE_MAX_SESSION_TURNS`（默认 12 轮）主动轮换温会话抑制长程漂移，在 Bridge `GET /health` 暴露按模型聚合的收敛/异常指标并输出结构化 `[doubao-magpie] alert` 告警日志；本机与远端桥接均内置独立**首语义事件看门狗**（`DOUBAO_MAGPIE_FIRST_EVENT_MS`，默认 `90s`），`: keep-alive` 心跳不会掩盖上游长时间静默挂起。
 - **双后端（本机 `local` + 远端 `remote` 桥接）**：
   - **`local`**：在 `darwin-arm64` / `linux-x64` / `win32-x64` 上直接拉起 `doubao acp serve`。
   - **`remote`**：内置零依赖 **`doubao-cli-bridge`**（`bin/bridge.mjs`，Bearer Token 鉴权 HTTP+NDJSON），让没有原生二进制的 **`linux-arm64` Docker 容器**（如 Apple Silicon 上的 `magpie-claude`）或不希望保留豆包凭证的宿主机直接调用远端官方 CLI。

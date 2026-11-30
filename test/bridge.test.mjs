@@ -210,3 +210,26 @@ test("bridge close aborts active streaming turns promptly and rejects new reques
   assert.equal(turnAborted, true);
   assert.equal(backendClosed, true);
 });
+
+test("bridge /health exposes backend convergence metrics when available", async () => {
+  const backend = /** @type {any} */ ({
+    async authStatus() { return { installed: true, loggedIn: true, version: "2.38.4" }; },
+    getMetrics() { return { totalTurns: 5, reusedSessions: 3, taintedEvictions: 1, rotatedSessions: 0, byModel: { "m-fast": { turns: 5, anomalies: 1, errors: 0 } } }; },
+    async listModels() { return []; },
+    async *streamTurn() {},
+    async close() {},
+  });
+  const bridge = createBridgeServer({ token: "secret", backend });
+  const addr = await bridge.listen(0, "127.0.0.1");
+  try {
+    const res = await fetch(`http://127.0.0.1:${addr.port}/health`, { headers: { authorization: "Bearer secret" } });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.metrics.totalTurns, 5);
+    assert.equal(body.metrics.reusedSessions, 3);
+    assert.equal(body.metrics.byModel["m-fast"].anomalies, 1);
+  } finally {
+    await bridge.close();
+  }
+});
