@@ -172,6 +172,37 @@ test("remote client preserves capacity retryAfter, enforces timeouts, stops at d
     async () => { for await (const _ of bigLineClient.streamTurn({ model: "m", messages: [] })) {} },
     (/** @type {any} */ err) => err.code === "BRIDGE_PROTOCOL_ERROR" && err.status === 502,
   );
+
+  // 6. Multiple valid NDJSON lines arriving in one chunk pass per-line byte limit
+  const twoLines = '{"type":"text","text":"a"}\n{"type":"done","content":"a","reasoning":"","toolCalls":[]}\n';
+  const multiLineClient = new RemoteBridgeBackend({
+    baseUrl: "http://bridge.local",
+    maxLineBytes: 70,
+    fetcher: async () => new Response(twoLines, { status: 200 }),
+  });
+  const gotEvents = [];
+  for await (const ev of multiLineClient.streamTurn({ model: "m", messages: [] })) gotEvents.push(ev.type);
+  assert.deepEqual(gotEvents, ["text", "done"]);
+
+  // 7. Heartbeat comments alone do NOT satisfy firstEventTimeoutMs (catches silent hung upstream)
+  const keepAliveOnly = new ReadableStream({
+    start(controller) {
+      const iv = setInterval(() => {
+        try { controller.enqueue(new TextEncoder().encode(": keep-alive\n")); } catch { clearInterval(iv); }
+      }, 10);
+      setTimeout(() => clearInterval(iv), 300);
+    },
+  });
+  const firstEventClient = new RemoteBridgeBackend({
+    baseUrl: "http://bridge.local",
+    readIdleTimeoutMs: 500,
+    firstEventTimeoutMs: 45,
+    fetcher: async () => new Response(keepAliveOnly, { status: 200 }),
+  });
+  await assert.rejects(
+    async () => { for await (const _ of firstEventClient.streamTurn({ model: "m", messages: [] })) {} },
+    (/** @type {any} */ err) => err.code === "FIRST_EVENT_TIMEOUT" && err.status === 504,
+  );
 });
 
 test("remote client marks AbortError as canceled", async () => {

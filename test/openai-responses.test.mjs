@@ -423,4 +423,43 @@ test("Responses merges mixed assistant text + function_call, normalizes json_sch
   capturedEffort = undefined;
   await handleResponses(effortBackend, { model: "m", stream: false, input: "hi" }, { defaultEffort: "medium" });
   assert.equal(capturedEffort, "medium");
+
+  // Empty / whitespace string input must be rejected with 400
+  assert.throws(
+    () => responsesToChatRequest({ model: "m", input: "   " }),
+    (/** @type {any} */ err) => err.status === 400 && err.code === "INVALID_REQUEST",
+  );
+
+  // Alternating reasoning -> text -> reasoning -> text must NOT duplicate prior reasoning in SSE
+  const alternating = fakeBackend([
+    { type: "reasoning", text: "R1" },
+    { type: "text", text: "T1" },
+    { type: "reasoning", text: "R2" },
+    { type: "text", text: "T2" },
+    { type: "done", content: "T1T2", reasoning: "R1R2", toolCalls: [], stopReason: "end_turn" },
+  ]);
+  const altSse = await readSse(await handleResponses(alternating, { model: "m", stream: true, input: "hi" }));
+  const completedLine = altSse.split("\n").find((l) => l.startsWith("data: ") && l.includes('"response.completed"'));
+  assert.ok(completedLine);
+  const completedPayload = JSON.parse(completedLine.slice(6));
+  const reasoningItems = completedPayload.response.output.filter((o) => o.type === "reasoning");
+  assert.equal(reasoningItems.length, 2);
+  assert.equal(reasoningItems[0].summary[0].text, "R1");
+  assert.equal(reasoningItems[1].summary[0].text, "R2");
+
+  // Upstream stopReason="max_tokens" maps to Chat finish_reason="length" and Responses status="incomplete"
+  const maxTokBackend = fakeBackend([
+    { type: "text", text: "cut" },
+    { type: "done", content: "cut", reasoning: "", toolCalls: [], stopReason: "max_tokens" },
+  ]);
+  const chatMax = await (await handleChatCompletions(maxTokBackend, { model: "m", stream: false, messages: [{ role: "user", content: "hi" }] })).json();
+  assert.equal(chatMax.choices[0].finish_reason, "length");
+  const chatMaxSse = await readSse(await handleChatCompletions(maxTokBackend, { model: "m", stream: true, messages: [{ role: "user", content: "hi" }] }));
+  assert.match(chatMaxSse, /"finish_reason":"length"/);
+
+  const respMax = await (await handleResponses(maxTokBackend, { model: "m", stream: false, input: "hi" })).json();
+  assert.equal(respMax.status, "incomplete");
+  assert.equal(respMax.incomplete_details.reason, "max_output_tokens");
+  const respMaxSse = await readSse(await handleResponses(maxTokBackend, { model: "m", stream: true, input: "hi" }));
+  assert.match(respMaxSse, /event: response\.incomplete/);
 });

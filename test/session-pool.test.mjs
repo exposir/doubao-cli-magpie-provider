@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -163,6 +163,21 @@ if (args[0] === "acp" && args[1] === "serve") {
         const call = "<magpie_tool_call>" + JSON.stringify({ name: "read_file", arguments: { path: "demo.ts" } }) + "</magick_tool_call>";
         send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: call } } } });
         send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        return;
+      }
+
+      if (text.includes("TWO_TOOLS_TURN")) {
+        const c1 = ${JSON.stringify(TOOL_OPEN)} + JSON.stringify({ name: "read_file", arguments: { path: "a.ts" } }) + ${JSON.stringify(TOOL_CLOSE)};
+        const c2 = ${JSON.stringify(TOOL_OPEN)} + JSON.stringify({ name: "read_file", arguments: { path: "b.ts" } }) + ${JSON.stringify(TOOL_CLOSE)};
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "wrong-session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "WRONG_SESSION" } } } });
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: c1 + "\\n" + c2 } } } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        return;
+      }
+
+      if (text.includes("MAX_TOKENS_TURN")) {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial..." } } } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "max_tokens" } });
         return;
       }
 
@@ -634,6 +649,96 @@ test("LocalAcpBackend cancels runaway simulated tool turns early and taint-evict
     }
     assert.equal(deniedDone.content, "PERM=reject");
     assert.equal(backend.pool.size, 0, "built-in tool denial must taint-evict its ACP session");
+
+    // 4. parallelToolCalls=false dropping calls taints session, closes worker before done, and ignores wrong-session updates
+    const gen = backend.streamTurn({
+      model: "m-fast",
+      messages: [{ role: "user", content: "TWO_TOOLS_TURN" }],
+      tools,
+      parallelToolCalls: false,
+    });
+    /** @type {any} */
+    let filteredDone;
+    while (true) {
+      const next = await gen.next();
+      if (next.done) break;
+      const val = /** @type {any} */ (next.value);
+      if (val?.type === "done") {
+        filteredDone = val;
+        // Pause right after done BEFORE draining generator: tainted worker MUST already be closed & untracked
+        assert.equal(backend.pool.size, 0);
+        assert.equal(backend.activeWorkers.size, 0);
+        break;
+      }
+    }
+    await gen.return();
+    assert.equal(filteredDone.content, "");
+    assert.equal(filteredDone.toolCalls.length, 1);
+
+    // 5. stopReason="max_tokens" propagates cleanly
+    let maxTokDone;
+    for await (const ev of backend.streamTurn({
+      model: "m-fast",
+      messages: [{ role: "user", content: "MAX_TOKENS_TURN" }],
+    })) {
+      if (ev.type === "done") maxTokDone = ev;
+    }
+    assert.equal(maxTokDone.stopReason, "max_tokens");
+
+    // 6. selectPermissionOutcome cancels allowed image read when server only advertises reject
+    const fakeDir = mkdtempSync(join(tmpdir(), "img-perm-check-"));
+    const fakeFile = join(fakeDir, "a.png");
+    writeFileSync(fakeFile, "x");
+    try {
+      assert.deepEqual(
+        selectPermissionOutcome({
+          toolCall: { kind: "read", rawInput: { file_path: fakeFile } },
+          options: [{ optionId: "reject", kind: "reject_once" }],
+        }, realpathSync(fakeDir)),
+        { outcome: { outcome: "cancelled" } },
+      );
+    } finally {
+      rmSync(fakeDir, { recursive: true, force: true });
+    }
+  } finally {
+    await backend.close();
+    cli.cleanup();
+  }
+});
+
+test("LocalAcpBackend enforces firstEventTimeoutMs and protects early stop from late stall timers", async () => {
+  const cli = createFakeCli();
+  const backend = new LocalAcpBackend({
+    command: cli.command,
+    args: cli.args,
+    limits: { minFreeDiskBytes: 0, idleRuntimeMs: 0, firstEventTimeoutMs: 60, stallTimeoutMs: 40, maxTurnMs: 0 },
+    reap: false,
+  });
+  const tools = [{ type: "function", function: { name: "read_file", description: "read", parameters: { type: "object" } } }];
+  try {
+    // 1. Silent hung turn triggers FIRST_EVENT_TIMEOUT / TURN_STALLED and leaves zero leaked workers
+    await assert.rejects(
+      async () => {
+        for await (const _ of backend.streamTurn({ model: "m-fast", messages: [{ role: "user", content: "STALL_TURN" }] })) {}
+      },
+      (/** @type {any} */ err) => err.status === 504 && (err.code === "FIRST_EVENT_TIMEOUT" || err.code === "TURN_STALLED"),
+    );
+    assert.equal(backend.activeWorkers.size, 0);
+    assert.equal(backend.gate.active, 0);
+
+    // 2. Runaway early stop commits terminal state & clears stall timer even if consumer pauses > stallTimeoutMs
+    const gen = backend.streamTurn({
+      model: "m-fast",
+      messages: [{ role: "user", content: "RUNAWAY_TOOL_TURN" }],
+      tools,
+    });
+    await new Promise((r) => setTimeout(r, 90));
+    let doneEv;
+    for await (const ev of gen) {
+      if (ev.type === "done") doneEv = ev;
+    }
+    assert.ok(doneEv);
+    assert.equal(doneEv.toolCalls.length, 1);
   } finally {
     await backend.close();
     cli.cleanup();

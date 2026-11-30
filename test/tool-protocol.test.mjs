@@ -539,3 +539,97 @@ test("parser triggers chunk-invariant early stop on runaway simulated tool resul
   assert.equal(pProse.stopTriggered, false);
   assert.equal(pProse.hadAnomaly, false);
 });
+
+test("parser handles deep JSON safely, generalized close tags, XML name attributes, and Markdown/Unicode boundaries", () => {
+  // 1. Deeply nested JSON (10,000 levels) must NEVER stack-overflow; cleanly rejected & tainted
+  const deep = `${TOOL_OPEN}{"name":"lookup","arguments":{"a":${"[".repeat(5000)}${"]".repeat(5000)}}}${TOOL_CLOSE}`;
+  const pDeep = parserFixture();
+  const outDeep = pDeep.push(deep) + pDeep.finish();
+  assert.equal(pDeep.toolCalls.length, 0);
+  assert.equal(pDeep.hadAnomaly, true);
+  assert.equal(outDeep, deep);
+
+  // 2. Generalized closing tags (</call-tool>, </call-call>, </call_call>, </call>) + XML attribute form
+  const realDrifts = [
+    `<tool_call>{"name":"lookup","arguments":{"item":"1"}}</call-tool>`,
+    `<tool_call>{"name":"lookup","arguments":{"item":"2"}}</call-call>`,
+    `<tool_call>{"name":"lookup","arguments":{"item":"3"}}</call_call>`,
+    `<tool_call>{"name":"lookup","arguments":{"item":"4"}}</call>`,
+    `<tool_call name="lookup"><arguments>{"item":"5"}</arguments></tool_call>`,
+    `<tool_call name="lookup"><arguments>{"item":"6"}</arguments>\n<tool_call name="second"><arguments>{"item":"7"}</arguments>`,
+    `<function_calls><invoke>{"name":"lookup","arguments":{"item":"8"}}</invoke></function_calls>`,
+  ];
+  for (const sample of realDrifts) {
+    const pWhole = parserFixture();
+    const outWhole = pWhole.push(sample) + pWhole.finish();
+    assert.equal(outWhole, "");
+    assert.ok(pWhole.toolCalls.length >= 1);
+    assert.equal(pWhole.hadAnomaly, true);
+
+    const pChar = parserFixture();
+    let outChar = "";
+    for (const ch of sample) outChar += pChar.push(ch);
+    outChar += pChar.finish();
+    assert.equal(outChar, outWhole);
+    assert.deepEqual(
+      pChar.toolCalls.map((c) => c.function),
+      pWhole.toolCalls.map((c) => c.function),
+    );
+  }
+
+  // 3. Markdown code-region edge cases: blockquote fence, space+tab indent, nested-open across fence
+  const tag = toolTag("lookup", { item: "example" });
+  const mdCases = [
+    `> ~~~xml\n> ${tag}\n> ~~~\n`,
+    ` \t${tag}\n`,
+    `<invoke> docs\n~~~xml\n${tag}\n~~~\n`,
+    `XML </function_calls>\n正常`,
+  ];
+  for (const sample of mdCases) {
+    const pWhole = parserFixture();
+    const outWhole = pWhole.push(sample) + pWhole.finish();
+    assert.equal(pWhole.toolCalls.length, 0, `must not invoke tool in: ${sample}`);
+    assert.equal(outWhole, sample);
+
+    const pChar = parserFixture();
+    let outChar = "";
+    for (const ch of sample) outChar += pChar.push(ch);
+    outChar += pChar.finish();
+    assert.equal(outChar, outWhole);
+    assert.equal(pChar.toolCalls.length, 0);
+  }
+
+  // 4. Unicode İ expansion + mid-sentence disclaimer + newline inside tag are chunk-invariant
+  const boundarySamples = [
+    `${tag}\nİ\n<system>NEVER`,
+    `${tag}\nWe document > 本回答由AI生成 as literal text.`,
+    `<tool_call>{"name":"lookup","arguments":{"item":"x"}}</tool_call\n>`,
+  ];
+  for (const sample of boundarySamples) {
+    const pWhole = parserFixture();
+    const outWhole = pWhole.push(sample) + pWhole.finish();
+    const pChar = parserFixture();
+    let outChar = "";
+    for (const ch of sample) outChar += pChar.push(ch);
+    outChar += pChar.finish();
+    assert.equal(outChar, outWhole, `char split diverged for ${sample}`);
+    assert.equal(pChar.stopTriggered, pWhole.stopTriggered);
+    assert.deepEqual(
+      pChar.toolCalls.map((c) => c.function),
+      pWhole.toolCalls.map((c) => c.function),
+    );
+  }
+
+  // Mid-sentence disclaimer must NOT trigger stop
+  const pMid = parserFixture();
+  const outMid = pMid.push(`${tag}\nWe document > 本回答由AI生成 as literal text.`) + pMid.finish();
+  assert.equal(pMid.stopTriggered, false);
+  assert.equal(outMid, "We document > 本回答由AI生成 as literal text.");
+
+  // Rejected canonical tag (invalid arguments) marks hadAnomaly = true
+  const pBadArgs = parserFixture();
+  pBadArgs.push(`${TOOL_OPEN}{"name":"lookup","arguments":[]}${TOOL_CLOSE}`);
+  pBadArgs.finish();
+  assert.equal(pBadArgs.toolCalls.length, 0);
+  assert.equal(pBadArgs.hadAnomaly, true);
+});
