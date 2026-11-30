@@ -425,6 +425,9 @@ test("parser recovers drifted/legacy tags, double opens, stray closes, JSON glit
     `<magagot_tool_call>{"name":"lookup","arguments":{"item":"a"}}</magpeg_tool_call>`,
     `<magpie_tool_call>{"name":"lookup","arguments":{"item":"a"}}</mag_tool_call>\n</magpite_tool_call>`,
     `<TOOL-CALL >{"name":"lookup","arguments":{"item":"a"}}</Tool-Call >`,
+    `<tool_call>{"name":"lookup","arguments":{"item":"a"}}</tool_call>\n</function_calls>`,
+    `<function_call>{"name":"lookup","arguments":{"item":"a"}}</function_call>\n</invoke>`,
+    `<点击>{"name":"lookup","arguments":{"item":"a"}}</点击>`,
   ];
   for (const sample of driftedSamples) {
     // Test both whole-chunk AND 1-char-at-a-time streaming for strict chunk invariance
