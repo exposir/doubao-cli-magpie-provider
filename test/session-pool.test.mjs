@@ -152,6 +152,20 @@ if (args[0] === "acp" && args[1] === "serve") {
         return;
       }
 
+      if (text.includes("RUNAWAY_TOOL_TURN")) {
+        const call = ${JSON.stringify(TOOL_OPEN)} + JSON.stringify({ name: "read_file", arguments: { path: "demo.ts" } }) + ${JSON.stringify(TOOL_CLOSE)};
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: call + "\\nExternal tool result [call_fake]:\\nHALLUCINATED" } } } });
+        // Deliberately do NOT finish session/prompt until cancelled by early stop!
+        return;
+      }
+
+      if (text.includes("TYPO_TOOL_TURN")) {
+        const call = "<magpie_tool_call>" + JSON.stringify({ name: "read_file", arguments: { path: "demo.ts" } }) + "</magick_tool_call>";
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: call } } } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        return;
+      }
+
       // Emit reasoning + either tool call on turn 1 or final answer on turn 2
       send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking..." } } } });
       if (turnCount === 1 && text.includes("NEED_TOOL")) {
@@ -565,6 +579,61 @@ test("LocalAcpBackend keeps warm worker managed on oversized follow-up and close
       },
       (/** @type {any} */ err) => err.code === "SERVICE_SHUTTING_DOWN" && err.status === 503,
     );
+  } finally {
+    await backend.close();
+    cli.cleanup();
+  }
+});
+
+test("LocalAcpBackend cancels runaway simulated tool turns early and taint-evicts anomalous warm sessions", async () => {
+  const cli = createFakeCli();
+  const backend = new LocalAcpBackend({
+    command: cli.command,
+    args: cli.args,
+    limits: { minFreeDiskBytes: 0, idleRuntimeMs: 60_000 },
+    reap: false,
+  });
+  const tools = [{ type: "function", function: { name: "read_file", description: "read", parameters: { type: "object" } } }];
+  try {
+    // 1. Runaway simulated tool result triggers early cancel + clean done + zero pooled worker
+    let runawayDone;
+    for await (const ev of backend.streamTurn({
+      model: "m-fast",
+      messages: [{ role: "user", content: "RUNAWAY_TOOL_TURN" }],
+      tools,
+    })) {
+      if (ev.type === "done") runawayDone = ev;
+    }
+    assert.ok(runawayDone);
+    assert.equal(runawayDone.content, "");
+    assert.equal(runawayDone.toolCalls.length, 1);
+    assert.equal(runawayDone.toolCalls[0].function.name, "read_file");
+    assert.equal(backend.pool.size, 0, "runaway turn must taint-evict its ACP session");
+
+    // 2. Drifted/typo tool tag succeeds cleanly but taint-evicts the warm ACP session so next turn rebuilds clean history
+    let typoDone;
+    for await (const ev of backend.streamTurn({
+      model: "m-fast",
+      messages: [{ role: "user", content: "TYPO_TOOL_TURN" }],
+      tools,
+    })) {
+      if (ev.type === "done") typoDone = ev;
+    }
+    assert.ok(typoDone);
+    assert.equal(typoDone.content, "");
+    assert.equal(typoDone.toolCalls.length, 1);
+    assert.equal(backend.pool.size, 0, "repaired typo turn must taint-evict its ACP session");
+
+    // 3. Built-in tool denial also taint-evicts the warm ACP session
+    let deniedDone;
+    for await (const ev of backend.streamTurn({
+      model: "m-fast",
+      messages: [{ role: "user", content: "TRY_BUILTIN_BASH" }],
+    })) {
+      if (ev.type === "done") deniedDone = ev;
+    }
+    assert.equal(deniedDone.content, "PERM=reject");
+    assert.equal(backend.pool.size, 0, "built-in tool denial must taint-evict its ACP session");
   } finally {
     await backend.close();
     cli.cleanup();

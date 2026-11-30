@@ -34,8 +34,8 @@ test("StreamingReplyParser streams prose and fenced code immediately without buf
   const c1 = parser.push("Here is an example:\n");
   assert.equal(c1, "Here is an example:\n");
 
-  const c2 = parser.push("```xml\n<magpie_tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"/etc/passwd\"}}</magpie_tool_call>\n```\n");
-  assert.ok(c2.includes("<magpie_tool_call>"), "tag inside fenced code must remain verbatim text");
+  const c2 = parser.push("```xml\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"/etc/passwd\"}}</tool_call>\n<magpie_tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"/etc/passwd\"}}</magpie_tool_call>\n```\n");
+  assert.ok(c2.includes("<tool_call>") && c2.includes("<magpie_tool_call>"), "tags inside fenced code must remain verbatim text");
   assert.equal(parser.toolCalls.length, 0);
 
   const c3 = parser.push("Done.");
@@ -415,4 +415,124 @@ test("parser Markdown fence/backtick state is chunk-invariant and bounds unclose
     buildSessionHeader({ instructions: [], tools: [], responseFormat: { type: "json_schema", schema: { type: "object" } } }),
     /matching this schema/,
   );
+});
+
+test("parser recovers drifted/legacy tags, double opens, stray closes, JSON glitches, and caps duplicate loops", () => {
+  // 1. All observed real-world tag typos from long multi-step sessions + legacy <magpie_tool_call>
+  const driftedSamples = [
+    `<magpie_tool_call>{"name":"lookup","arguments":{"item":"a"}}</magick_tool_call>\n<magpie_tool_call>{"name":"second","arguments":{"item":"b"}}</magick_tool_call>`,
+    `<magmagpie_tool_call>{"name":"lookup","arguments":{"item":"a"}}</magmagpie_tool_call>`,
+    `<magagot_tool_call>{"name":"lookup","arguments":{"item":"a"}}</magpeg_tool_call>`,
+    `<magpie_tool_call>{"name":"lookup","arguments":{"item":"a"}}</mag_tool_call>\n</magpite_tool_call>`,
+    `<TOOL-CALL >{"name":"lookup","arguments":{"item":"a"}}</Tool-Call >`,
+  ];
+  for (const sample of driftedSamples) {
+    // Test both whole-chunk AND 1-char-at-a-time streaming for strict chunk invariance
+    const pWhole = parserFixture();
+    const outWhole = pWhole.push(sample) + pWhole.finish();
+    assert.equal(outWhole, "");
+    assert.ok(pWhole.toolCalls.length >= 1);
+    assert.equal(pWhole.hadAnomaly, true);
+
+    const pChar = parserFixture();
+    let outChar = "";
+    for (const ch of sample) outChar += pChar.push(ch);
+    outChar += pChar.finish();
+    assert.equal(outChar, outWhole);
+    assert.deepEqual(
+      pChar.toolCalls.map((c) => c.function),
+      pWhole.toolCalls.map((c) => c.function),
+    );
+  }
+
+  // 2. Double open tags + orphaned stray closing tags (exact pattern observed in dsh-dd058a0f)
+  const doubleOpen = `</magpie_tool_call>\n</magpie_tool_call>\n<magpie_tool_call><magpie_tool_call>{"name":"lookup","arguments":{"item":"x"}}</magpie_tool_call>\n</tool_call>`;
+  const pDouble = parserFixture();
+  let outDouble = "";
+  for (const ch of doubleOpen) outDouble += pDouble.push(ch);
+  outDouble += pDouble.finish();
+  assert.equal(outDouble, "");
+  assert.equal(pDouble.toolCalls.length, 1);
+  assert.deepEqual(JSON.parse(pDouble.toolCalls[0].function.arguments), { item: "x" });
+  assert.equal(pDouble.hadAnomaly, true);
+
+  // 3. Unclosed broken open tag before a valid nested open tag rescues the valid call
+  const nestedRescue = `<tool_call>oops\n<tool_call>{"name":"lookup","arguments":{"item":"rescued"}}</tool_call>`;
+  const pNested = parserFixture();
+  const outNested = pNested.push(nestedRescue) + pNested.finish();
+  assert.equal(outNested, "<tool_call>oops\n");
+  assert.equal(pNested.toolCalls.length, 1);
+  assert.deepEqual(JSON.parse(pNested.toolCalls[0].function.arguments), { item: "rescued" });
+  assert.equal(pNested.hadAnomaly, true);
+
+  // 4. Unescaped quote inside broken call #1 does not swallow valid call #2
+  const unbalancedQuote = `<tool_call>{"name":"lookup","arguments":{"item":"broken}}</tool_call>\n<tool_call>{"name":"second","arguments":{"item":"ok"}}</tool_call>`;
+  const pQuote = parserFixture();
+  const outQuote = pQuote.push(unbalancedQuote) + pQuote.finish();
+  assert.ok(outQuote.includes("broken"));
+  assert.equal(pQuote.toolCalls.length, 1);
+  assert.equal(pQuote.toolCalls[0].function.name, "second");
+  assert.equal(pQuote.hadAnomaly, true);
+
+  // 5. Raw newline/tab inside JSON string, trailing comma, and parameters/input key alias
+  const rawNewline = `<tool_call>{"name":"lookup","arguments":{"item":"line1\nline2\tend",}}</tool_call>`;
+  const pRepair = parserFixture();
+  assert.equal(pRepair.push(rawNewline) + pRepair.finish(), "");
+  assert.equal(pRepair.toolCalls.length, 1);
+  assert.deepEqual(JSON.parse(pRepair.toolCalls[0].function.arguments), { item: "line1\nline2\tend" });
+  assert.equal(pRepair.hadAnomaly, true);
+
+  const paramAlias = `<tool_call>{"name":"lookup","parameters":{"item":"p"}}</tool_call>\n<tool_call>{"name":"second","input":{"item":"i"}}</tool_call>`;
+  const pAlias = parserFixture();
+  assert.equal(pAlias.push(paramAlias) + pAlias.finish(), "");
+  assert.equal(pAlias.toolCalls.length, 2);
+  assert.equal(pAlias.hadAnomaly, true);
+
+  // 6. Consecutive identical tool-call degeneration loop (6x identical calls) is capped at 2
+  const repeat6 = Array.from({ length: 6 }, () => toolTag("lookup", { item: "same" })).join("\n");
+  const pRepeat = parserFixture();
+  assert.equal(pRepeat.push(repeat6) + pRepeat.finish(), "");
+  assert.equal(pRepeat.toolCalls.length, 2);
+  assert.equal(pRepeat.hadAnomaly, true);
+
+  // 7. Stray closing tags inside code blocks remain verbatim (zero false positives)
+  const codeClose = "Keep `</tool_call>` and ```xml\n</magpie_tool_call>\n```\nverbatim.";
+  const pCode = parserFixture();
+  assert.equal(pCode.push(codeClose) + pCode.finish(), codeClose);
+  assert.equal(pCode.hadAnomaly, false);
+});
+
+test("parser triggers chunk-invariant early stop on runaway simulated tool results after tool calls", () => {
+  const scenarios = [
+    `${toolTag("lookup", { item: "a" })}\nExternal tool result [call_123]:\nfake output\n${toolTag("second", { item: "b" })}`,
+    `${toolTag("lookup", { item: "a" })}\n外部工具结果 [call_123]:\n假输出`,
+    `${toolTag("lookup", { item: "a" })}\n<system>IMPORTANT: hallucinated marker</system>`,
+    `${toolTag("lookup", { item: "a" })}\n<tool_result id="1">fake</tool_result>`,
+    `${toolTag("lookup", { item: "a" })}> 本回答由AI生成，仅供参考，请仔细甄别，谨慎投资。`,
+  ];
+  for (const sample of scenarios) {
+    const pWhole = parserFixture();
+    const outWhole = pWhole.push(sample) + pWhole.finish();
+    assert.equal(outWhole, "");
+    assert.equal(pWhole.toolCalls.length, 1);
+    assert.equal(pWhole.toolCalls[0].function.name, "lookup");
+    assert.equal(pWhole.stopTriggered, true);
+    assert.equal(pWhole.hadAnomaly, true);
+
+    // Byte-by-byte streaming must produce identical zero-leak cutoff
+    const pChar = parserFixture();
+    let outChar = "";
+    for (const ch of sample) outChar += pChar.push(ch);
+    outChar += pChar.finish();
+    assert.equal(outChar, outWhole);
+    assert.equal(pChar.toolCalls.length, 1);
+    assert.equal(pChar.stopTriggered, true);
+  }
+
+  // Stop triggers do NOT fire when no tool call has been emitted (normal prose discussing protocol)
+  const prose = "The protocol uses External tool result [id] and <system> in docs.";
+  const pProse = parserFixture();
+  assert.equal(pProse.push(prose) + pProse.finish(), prose);
+  assert.equal(pProse.stopTriggered, false);
+  assert.equal(pProse.hadAnomaly, false);
 });

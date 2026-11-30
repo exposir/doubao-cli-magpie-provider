@@ -13,7 +13,7 @@
 `doubao-cli-magpie-provider` 直接对接官方 **`@bytedance/doubao-cli`** 的 **ACP v1 协议（`doubao acp serve`）**，同时把**工具执行权 100% 留给调用方客户端**（如本机运行的 Claude Code、Codex、OpenCode、DeepSeek Harness `dsh`）：
 
 - **官方 CLI 通道**：复用 `doubao login` 官方登录态与原生安全栈，不碰网页 Cookie、不拉桌面窗口、默认支持 4 路并发，动态发现账号下全部官方模型（如 `DeepSeek V4.1 Flash`、`GLM 5.4`、`Qwen 4 Max`、`Kimi K3.1 Pro`、`Doubao 2.1 Pro`、`MiMo V2.6` 等）及各自推理档位。
-- **100% 客户端自主执行工具**：将 `doubao acp serve` 隔离在只读空目录（`0555`）中运行，通过 ACP 权限拦截拒绝所有内置工具调用（仅在附带图片时放行当前会话私有临时目录的 `Read`）；外部 `tools[]` 通过跨分块不变（chunk-invariant）的单调流式 `<magpie_tool_call>` 状态机解析，显式保护围栏代码、行内多反引号与 4 空格缩进代码，写盘前校验 PNG/JPEG/GIF/WEBP 魔数头，强制校验 `tool_choice` 与 `parallel_tool_calls: false`，同时清洗偶发泄露的 `<interaction_ask>`。
+- **100% 客户端自主执行工具**：将 `doubao acp serve` 隔离在只读空目录（`0555`）中运行，通过 ACP 权限拦截拒绝所有内置工具调用（仅在附带图片时放行当前会话私有临时目录的 `Read`）；外部 `tools[]` 通过跨分块不变（chunk-invariant）的单调流式 `<tool_call>` 状态机解析，显式保护围栏代码、行内多反引号与 4 空格缩进代码，自动恢复漂移/历史 `<magpie_tool_call>` 标签、重复开标签、游离闭合标签及 JSON 控制字符故障，检测到工具调用后的脑补续写（`External tool result [...]` 等）立即提前取消回合，并对异常温会话执行淘汰防 KV-Cache 投毒，同时校验 PNG/JPEG/GIF/WEBP 魔数头、强制执行 `tool_choice` 与 `parallel_tool_calls: false`，并清洗偶发泄露的 `<interaction_ask>`。
 - **真正生效的 ACP 多轮复用**：每轮正常结束后按 `(model, effort, instructions, tools, toolChoice, parallelToolCalls, responseFormat, 归一化 messages + 历史图片摘要 + assistantReply)` 的 SHA-256 缓存热会话；OpenAI Chat、Codex Responses（含同轮混合文本与 `function_call` 续轮）与 Anthropic `/v1/messages` 多轮工具回环均可精准命中同一 `sessionId`，**只发增量 delta**。
 - **严格校验、错误保真与进程安全**：
   - 建会话前按实时模型目录校验 model/effort（未知模型或档位返回 `400 UNKNOWN_MODEL` / `UNKNOWN_EFFORT`），支持 `X-Magpie-Effort` 头兜底、`Request.signal` 透传以及 Chat/Responses 双形态 `json_schema` 归一化；
@@ -91,7 +91,7 @@ magpie-doubao:
 
 ## 已知边界
 
-- **外部工具调用基于提示词定界协议**：豆包 CLI `2.38.4` 自身不提供“禁用内置工具并原生接受 OpenAI `tools[]`”接口；插件通过只读空目录 + ACP 拒绝内置工具 + `<magpie_tool_call>` 流式解析器桥接，极长多工具会话仍依赖模型对定界格式的遵从。
+- **外部工具调用基于提示词定界协议**：豆包 CLI `2.38.4` 自身不提供“禁用内置工具并原生接受 OpenAI `tools[]`”接口；插件通过只读空目录 + ACP 拒绝内置工具 + `<tool_call>` 流式解析器（含标签漂移恢复、合成停机提前取消与异常温会话淘汰）桥接，极长多工具会话仍依赖模型对定界格式的遵从。
 - **Token 用量为估算值**：豆包 ACP `2.38.4` 暂不输出 `usage_update`，`prompt_tokens` / `completion_tokens` 按 UTF-8 字节估算。
 - **`linux-arm64` 平台限制**：需配合内置 `doubao-cli-bridge` 走远端桥接模式。
 
